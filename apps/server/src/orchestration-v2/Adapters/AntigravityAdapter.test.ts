@@ -64,6 +64,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import { commandStep } from "../../provider/acp/AntigravityChildWork.testkit.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
@@ -363,6 +364,7 @@ const makeAgyProfile = Effect.fn("makeAgyProfile")(function* (prefix = "t3-agy-"
     seedSubagent,
     seedSwarmWorker,
     appendStep,
+    writeStep,
     writePlannerStep,
     writeCommandStep,
   };
@@ -2096,6 +2098,84 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       assert.equal(completed.turnItem.id, original!.id);
       assert.include(encodeJson(completed.turnItem), "Command exited with code 0.");
       assert.lengthOf(agy.offers, 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("keeps background output and the SQLite summary across detachment and completion", () =>
+    Effect.gen(function* () {
+      const profile = yield* makeAgyProfile();
+      const cmd = {
+        toolCallId: "call_bg_capture",
+        kind: "execute",
+        title: "Run command",
+        rawInput: { CommandLine: "python3 capture.py", WaitMsBeforeAsync: 5000 },
+      } as const;
+      const toolSummary = "Capture 60 frames if sky is clean";
+      yield* profile.writeStep(
+        17,
+        132,
+        2,
+        commandStep({ callId: cmd.toolCallId, commandLine: cmd.rawInput.CommandLine, toolSummary }),
+      );
+      const writeLog = (body: string) =>
+        profile.writeFile(SESSION_ID, "tasks", "task-17.log", body);
+      const initial = "sky median 412 ADU\n";
+      yield* writeLog(initial);
+      const agy = yield* openRunningCommand(
+        {},
+        {
+          profileDirectory: profile.dir,
+          initialToolCalls: [{ sessionUpdate: "tool_call", ...cmd, status: "in_progress" }],
+          agentVersion: "1.5.29",
+          holdsFirstPrompt: true,
+          skipInitialUsage: true,
+        },
+      );
+      const turn = yield* agy.thread.startTurn("capture");
+      const running = yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) =>
+          e.turnItem.type === "command_execution" &&
+          e.turnItem.status === "running" &&
+          e.turnItem.title === toolSummary,
+      );
+      const itemId = running.turnItem.id;
+      const live = yield* agy.harness.awaitEventOf(
+        "command_output.delta",
+        (e) => e.itemId === itemId,
+      );
+      assert.equal(live.chunk, initial);
+
+      yield* profile.writePlannerStep(18);
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("11 seconds");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+
+      const progress = initial + "30 frames captured\n";
+      yield* writeLog(progress);
+      // Verify the detached command keeps polling its task log before any new ACP update arrives.
+      yield* TestClock.adjust("500 millis");
+      yield* agy.harness.awaitEventOf(
+        "command_output.delta",
+        (e) => e.itemId === itemId && e.chunk.includes("30 frames captured"),
+      );
+      // A delayed ACP snapshot must not replace newer output from the task log.
+      yield* agy.send(u.tcu(cmd.toolCallId, "in_progress", { rawOutput: { output: initial } }));
+      const output = progress + "60 frames captured\n";
+      yield* writeLog(output);
+      yield* agy.send(u.cmdDone(cmd, output));
+      const completed = yield* agy.harness.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.id === itemId && e.turnItem.status === "completed",
+      );
+      assert.equal(completed.turnItem.title, toolSummary);
+      assert.equal(
+        agy.harness
+          .eventsOf("command_output.delta")
+          .filter((e) => e.itemId === itemId)
+          .reduce((text, e) => (e.replace ? e.chunk : text + e.chunk), ""),
+        output,
+      );
     }).pipe(Effect.provide(layerSession)),
   );
 
