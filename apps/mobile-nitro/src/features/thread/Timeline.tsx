@@ -59,6 +59,7 @@ import {
   assistantCitationLabel,
   assistantCitationsToPlainText,
   collectAssistantCitations,
+  isQuotableAssistantMessage,
 } from "@t3tools/shared/assistantCitations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
@@ -1025,7 +1026,9 @@ const AssistantMessage = memo(function AssistantMessage(props: {
       {props.showMeta ? (
         <View layout={ASSISTANT_META_LAYOUT}>
           <CopyButton text={text} size={30} />
-          {canQuote && hasText ? (
+          {canQuote &&
+          hasText &&
+          isQuotableAssistantMessage(message.projectedItem?.item.nativeItemRef) ? (
             <Pressable
               onPress={() =>
                 openQuoteAssistantMessageSheet({
