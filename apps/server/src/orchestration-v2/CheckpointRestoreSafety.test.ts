@@ -777,6 +777,150 @@ it.effect("builds full thread shells only for threads in the restored worktree",
   }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
 );
 
+it.effect("ignores an enclosing project root for a managed worktree", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    const parent = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-project-root-" }),
+    );
+    const worktreePath = path.join(parent, "worktrees", "repo", "feature");
+    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+    const projectId = ProjectId.make("restore-enclosing-project");
+    yield* projects.apply({
+      sequence: 0,
+      eventId: EventId.make("seed:enclosing:project"),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: DateTime.formatIso(NOW),
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId,
+        title: "Home",
+        workspaceRoot: parent,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: DateTime.formatIso(NOW),
+        updatedAt: DateTime.formatIso(NOW),
+      },
+    });
+    yield* projections.apply(
+      threadCreatedEvent(
+        "seed:enclosing:other",
+        makeThread(ThreadId.make("restore-enclosing-other"), NOW, { projectId }),
+      ),
+    );
+    const check = (managed: boolean) =>
+      checkIsolated(
+        { id: ThreadId.make("restore-enclosing"), worktreePath },
+        { cwd: worktreePath },
+        null,
+        () => managed,
+      );
+
+    assert.isTrue(yield* check(true));
+    assert.isFalse(yield* check(false));
+  }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
+);
+
+it.effect("keeps an exact cwd overlap even when the managed worktree encloses a repository", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const parent = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-exact-" }),
+    );
+    const worktreePath = path.join(parent, "worktrees", "repo", "feature");
+    const nestedRepo = path.join(worktreePath, "nested");
+    yield* fileSystem.makeDirectory(nestedRepo, { recursive: true });
+    const otherId = ThreadId.make("restore-exact-other");
+    yield* projections.apply(
+      threadCreatedEvent(
+        "seed:exact:other",
+        makeThread(otherId, NOW, {
+          projectId: ProjectId.make("restore-project"),
+          worktreePath: path.join(parent, "other"),
+        }),
+      ),
+    );
+    yield* projections.apply(
+      checkpointScopeCreatedEvent(
+        "seed:exact:other:scope",
+        makeCheckpointScope(otherId, CheckpointScopeId.make("restore-exact-other"), NOW, {
+          cwd: worktreePath,
+        }),
+      ),
+    );
+    const isolated = yield* checkIsolated(
+      { id: ThreadId.make("restore-exact"), worktreePath },
+      { cwd: worktreePath },
+      {
+        repositories: [
+          { repositoryPath: "/tracked/nested", worktreePath: nestedRepo, name: "nested" },
+        ],
+      },
+      () => true,
+    );
+
+    assert.isFalse(isolated);
+  }).pipe(Effect.scoped, Effect.provide(makeIsolationStoreLayer())),
+);
+
+it.effect("does not dedupe a cwd against another thread's worktree", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const parent = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-v2-restore-dedupe-" }),
+    );
+    const enclosing = path.join(parent, "worktrees");
+    const worktreePath = path.join(enclosing, "repo", "feature");
+    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+    const scopeThread = ThreadId.make("restore-dedupe-scope");
+    const worktreeThread = ThreadId.make("restore-dedupe-worktree");
+    yield* projections.apply(
+      threadCreatedEvent(
+        "seed:dedupe:scope",
+        makeThread(scopeThread, NOW, {
+          projectId: ProjectId.make("restore-project"),
+          worktreePath: path.join(parent, "elsewhere"),
+        }),
+      ),
+    );
+    yield* projections.apply(
+      threadCreatedEvent(
+        "seed:dedupe:worktree",
+        makeThread(worktreeThread, NOW, {
+          projectId: ProjectId.make("restore-project"),
+          worktreePath: enclosing,
+        }),
+      ),
+    );
+    yield* projections.apply(
+      checkpointScopeCreatedEvent(
+        "seed:dedupe:scope:cwd",
+        makeCheckpointScope(scopeThread, CheckpointScopeId.make("restore-dedupe-scope"), NOW, {
+          cwd: enclosing,
+        }),
+      ),
+    );
+    const isolated = yield* checkIsolated(
+      { id: ThreadId.make("restore-dedupe"), worktreePath },
+      { cwd: worktreePath },
+      null,
+      () => true,
+    );
+
+    assert.isFalse(isolated);
+
 it.effect.each([
   { sideChat: "answering questions", running: false, toolItems: 0, isolated: true },
   { sideChat: "running", running: true, toolItems: 0, isolated: false },

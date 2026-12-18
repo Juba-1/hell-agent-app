@@ -306,6 +306,7 @@ export const layer: Layer.Layer<
         projections,
         projects,
         path,
+        isManagedWorktreePath,
       });
       const sharedWorkspace = () =>
         new CheckpointRollbackExecutionError({
