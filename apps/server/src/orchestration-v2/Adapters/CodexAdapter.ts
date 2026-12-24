@@ -178,6 +178,7 @@ import {
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
+  mcpElicitationRequiresConfirmation,
   persistableCodexMcpTool,
   toMcpElicitationResponse,
 } from "../../provider/CodexMcpElicitation.ts";
@@ -7785,7 +7786,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // answered here: a turn's runtime mode alone does not say the thread is in Full access.
             if (
               ownRequest === undefined &&
-              context.input.runtimePolicy.runtimeMode === "full-access"
+              context.input.runtimePolicy.runtimeMode === "full-access" &&
+              !mcpElicitationRequiresConfirmation(payload)
             ) {
               return acceptance;
             }
