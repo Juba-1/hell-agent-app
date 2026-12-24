@@ -440,14 +440,20 @@ export function NewTaskDraftScreen(props: {
   const isComposerInteractionLocked =
     isIncomingShareTransferPending || flow.submitting || isImportingContext;
   const { environments, selectedEnvironmentId, switchEnvironment, switchingToEnvironmentId } = flow;
+  const switchableEnvironments = environments.filter(
+    (environment) => environment.canSwitch || environment.environmentId === selectedEnvironmentId,
+  );
   const cycleEnvironment = () => {
     if (isComposerInteractionLocked) return true;
-    const next = nextEnvironmentId(environments, switchingToEnvironmentId ?? selectedEnvironmentId);
+    const next = nextEnvironmentId(
+      switchableEnvironments,
+      switchingToEnvironmentId ?? selectedEnvironmentId,
+    );
     if (next !== null) void switchEnvironment(next);
     return true;
   };
   const cycleEnvironmentCommands =
-    isFocused && environments.length > 1 ? (["cycleHost"] as const) : [];
+    isFocused && switchableEnvironments.length > 1 ? (["cycleHost"] as const) : [];
   useHardwareKeyboardCommand(cycleEnvironmentCommands, cycleEnvironment);
   const preventRemove =
     (isIncomingShareHoldingRoute && !isProjectPickerReturnActive) || flow.submitting;
