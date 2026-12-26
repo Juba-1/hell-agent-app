@@ -510,6 +510,7 @@ export const AntigravityDriver: ProviderDriver<
             version: cachedStatus.version,
             slashCommands: cachedStatus.slashCommands,
             models: cachedStatus.models,
+            accountEmail: cachedStatus.auth.email,
           }
         : undefined;
     for (const directory of [
