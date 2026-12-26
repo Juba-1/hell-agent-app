@@ -2325,7 +2325,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       const baseRef = { target: { __typename: "Commit", oid: "base-tip" } };
       const head = {
         baseRef,
-        headRef: { id: "REF" },
+        headRef: { id: "REF", refUpdateRule: null },
         headRepository: { nameWithOwner: "acme/web", viewerPermission: "WRITE" },
       };
       const compare = "repos/acme/web/compare/base-tip...abc123?per_page=1";
@@ -2503,7 +2503,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       description: "base-only write",
       basePermission: "WRITE",
       sourcePermission: "READ",
-      headRef: { id: "REF" },
+      headRef: { id: "REF", refUpdateRule: null },
       expected: false,
       actionAllowed: false,
       maintainerCanModify: true,
@@ -2513,7 +2513,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       description: "base-only write without maintainer edits",
       basePermission: "WRITE",
       sourcePermission: "READ",
-      headRef: { id: "REF" },
+      headRef: { id: "REF", refUpdateRule: null },
       expected: false,
       actionAllowed: false,
       maintainerCanModify: false,
@@ -2523,7 +2523,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       description: "read-only access",
       basePermission: "READ",
       sourcePermission: "READ",
-      headRef: { id: "REF" },
+      headRef: { id: "REF", refUpdateRule: null },
       expected: false,
       actionAllowed: false,
       maintainerCanModify: true,
@@ -2533,11 +2533,21 @@ layer("GitHubPullRequestApi.layer", (it) => {
       description: "source-only write",
       basePermission: "READ",
       sourcePermission: "WRITE",
-      headRef: { id: "REF" },
+      headRef: { id: "REF", refUpdateRule: null },
       expected: true,
       actionAllowed: true,
       maintainerCanModify: false,
       canPushHead: true,
+    },
+    {
+      description: "source write on a protected branch",
+      basePermission: "WRITE",
+      sourcePermission: "WRITE",
+      headRef: { id: "REF", refUpdateRule: { viewerCanPush: false } },
+      expected: true,
+      actionAllowed: true,
+      maintainerCanModify: true,
+      canPushHead: false,
     },
   ])(
     "uses source branch access in both permission reads for $description",
