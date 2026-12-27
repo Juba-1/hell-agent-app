@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
+  KNOWN_TURN_ITEM_TYPES,
   ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
   StoredOrchestrationThreadSnapshot,
 } from "./orchestrationCache.ts";
@@ -244,6 +245,7 @@ describe("cooperative thread cache encoding", () => {
         encodeOriginal({
           ...stored(projection),
           schemaVersion: ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
+          turnItemTypes: KNOWN_TURN_ITEM_TYPES,
         });
       const cold = projectionWith(70);
       expect(yield* encode(stored(cold))).toEqual(Option.some(yield* original(cold)));
@@ -319,12 +321,29 @@ describe("cooperative thread cache encoding", () => {
         );
         const record = JSON.parse(payload) as { schemaVersion: number };
         expect(preDeferredTurnVersions).not.toContain(record.schemaVersion);
-        // Their records hold no deferred-turn folds, so this client still reads them.
-        const legacy = JSON.stringify({
-          ...record,
-          schemaVersion: format === "full" ? 5 : 6,
-        });
-        expect((yield* decodeStoredThreadSnapshot(legacy)).snapshot.projection).toEqual(projection);
+      }
+    }),
+  );
+
+  it.effect("discards a thread saved by a client that skipped item types this one knows", () =>
+    Effect.gen(function* () {
+      for (const format of ["full", "compact"] as const) {
+        const raw = Option.getOrThrow(
+          yield* makeStoredThreadSnapshotEncoder({ format })(stored(projectionWith(3))),
+        );
+        const { turnItemTypes, ...record } = JSON.parse(raw);
+        const decodes = (saved: object) =>
+          Effect.map(
+            Effect.exit(decodeStoredThreadSnapshot(JSON.stringify(saved))),
+            (exit) => exit._tag === "Success",
+          );
+        const older = turnItemTypes.filter((type: string) => type !== "handoff_request");
+        expect(yield* decodes({ ...record, turnItemTypes: older })).toBe(false);
+        // Clients before the list existed skipped types too.
+        expect(yield* decodes(record)).toBe(false);
+        // A newer client skipped nothing this one knows.
+        const newer = [...turnItemTypes, "future_item"];
+        expect(yield* decodes({ ...record, turnItemTypes: newer })).toBe(true);
       }
     }),
   );
