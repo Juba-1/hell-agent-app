@@ -335,6 +335,12 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
+/** Saves pending draft edits now; false when they could not be saved yet. */
+export function flushComposerDrafts(): boolean {
+  // A write that ran out of storage is only visible as one that never became the last write.
+  return composerDebouncedStorage.flush() && composerDraftLastWrite === composerDraftPendingWrite;
+}
+
 export const PersistedComposerImageAttachment = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
