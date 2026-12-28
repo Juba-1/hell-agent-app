@@ -23,7 +23,11 @@ import {
 } from "@t3tools/shared/markdownGithubAlerts";
 import { parseUrl } from "@t3tools/shared/url";
 import { isWindowsDrivePath } from "@t3tools/shared/path";
-import { absoluteFilePathMatches, literalFileLinkLabel } from "@t3tools/shared/markdownLinks";
+import {
+  absoluteFilePathMatches,
+  literalFileLinkLabel,
+  markdownWithClosedFolderLinks,
+} from "@t3tools/shared/markdownLinks";
 import {
   rehypeNormalizeLocalFileLinks,
   rehypePreserveImageSourceMeta,
@@ -497,7 +501,7 @@ function hasRawHeading(source: string, options: RenderOptions): boolean {
 }
 
 /**
- * Words' HTML for `markdown` as hast. A position marks what Words generated, so raw HTML that
+ * Words' HTML for `text` as hast. A position marks what Words generated, so raw HTML that
  * writes its own `data-sourcepos` keeps none: Words' elements are those it also writes with raw
  * HTML escaped, and a range claimed more often than that is trusted for none of its claimants.
  */
@@ -514,7 +518,8 @@ interface MarkdownHtml {
   readonly copiesPositions: boolean;
 }
 
-function markdownHtml(markdown: string, options: RenderOptions): MarkdownHtml {
+function markdownHtml(text: string, options: RenderOptions): MarkdownHtml {
+  const markdown = markdownWithClosedFolderLinks(text);
   const source = options.texDelimiters ? markdownWithWholeDisplayMath(markdown, false) : markdown;
   return {
     markdown,
