@@ -4049,11 +4049,7 @@ export default function ChatView(props: ChatViewProps) {
     key: string;
     rosterKey: string;
   } | null>(null);
-  const rosterKey = JSON.stringify([
-    serverTeamMode,
-    serverTeamMaxTurns,
-    ...serverTeamMembers.map(teamModelKey),
-  ]);
+  const rosterKey = JSON.stringify([serverTeamMode, serverTeamMaxTurns, serverTeamMembers]);
   const pendingHere = pendingTeam?.key === routeThreadKey && pendingTeam.rosterKey === rosterKey;
   const canEditTeam = supportsThreadTeams && canOperateThread && !isWorking && !pendingHere;
   if (pendingTeam && !pendingHere) setPendingTeam(null);
@@ -4065,11 +4061,7 @@ export default function ChatView(props: ChatViewProps) {
     if (activeThreadId === null || !canEditTeam) return;
     const nextMode = input.teamMode ?? serverTeamMode;
     const nextMaxTurns = input.teamMaxTurns ?? serverTeamMaxTurns;
-    const nextKey = JSON.stringify([
-      nextMode,
-      nextMaxTurns,
-      ...input.teamMembers.map(teamModelKey),
-    ]);
+    const nextKey = JSON.stringify([nextMode, nextMaxTurns, input.teamMembers]);
     if (nextKey === rosterKey || (input.teamMembers.length < 2 && !serverTeamMembers.length))
       return;
     const pending = { key: routeThreadKey, rosterKey };
