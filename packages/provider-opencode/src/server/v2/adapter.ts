@@ -1121,14 +1121,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       { readonly state: ThreadState; readonly turn: ActiveTurn }
     >();
     let textFlushScheduled = false;
+    const drainPendingText = (now: DateTime.Utc) => {
+      const out: Array<ProviderAdapter.ProviderAdapterEvent> = [];
+      for (const [open, { state, turn }] of pendingText) {
+        if (state.active === turn) out.push(...textEvents(state, turn, open, false, now));
+      }
+      pendingText.clear();
+      return out;
+    };
     // Runs in one step, so the timer needs no lock and slow work under it cannot hold text back.
     const flushPendingText = () =>
       Effect.map(DateTime.now, (now) => {
-        for (const [open, { state, turn }] of pendingText) {
-          if (state.active === turn) publishText(state, turn, open, false, now);
-        }
-        pendingText.clear();
+        const out = drainPendingText(now);
+        if (out.length > 0) Queue.offerAllUnsafe(events, out);
       });
+    const takePendingText = Effect.map(DateTime.now, drainPendingText);
     const emit = (event: ProviderAdapter.ProviderAdapterEvent): Effect.Effect<void> =>
       Effect.suspend(() => (pendingText.size > 0 ? flushPendingText() : Effect.void)).pipe(
         Effect.andThen(Queue.offer(events, event)),
@@ -1521,7 +1528,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       publishText(state, turn, entry, completed, updatedAt, phase);
     });
 
-    const publishText = (
+    const textEvents = (
       state: ThreadState,
       turn: ActiveTurn,
       entry: OpenBlock,
@@ -1532,7 +1539,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const { block, kind } = entry;
       const nativeId = `${block.assistantMessageID}:${kind}:${block.ordinal}`;
       // A running snapshot must never land after the block's completion.
-      if (!completed && turn.texts.get(nativeId) !== entry) return;
+      if (!completed && turn.texts.get(nativeId) !== entry) return [];
       const status = completed ? "completed" : "running";
       const completedAt = completed ? updatedAt : null;
       const nodeKind = kind === "text" ? "assistant_message" : "reasoning";
@@ -1583,9 +1590,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           },
         );
       }
-      Queue.offerAllUnsafe(events, out);
       entry.published = true;
       entry.publishedFor = publishedFor;
+      return out;
+    };
+
+    const publishText = (
+      state: ThreadState,
+      turn: ActiveTurn,
+      entry: OpenBlock,
+      completed: boolean,
+      updatedAt: DateTime.Utc,
+      phase?: "final_answer",
+    ) => {
+      const out = textEvents(state, turn, entry, completed, updatedAt, phase);
+      if (out.length > 0) Queue.offerAllUnsafe(events, out);
     };
 
     // Background reports delivered into a running turn never reach a wake, so show them here.
@@ -6664,6 +6683,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         return session;
       },
       events: Stream.fromQueue(events),
+      flushPendingEvents: takePendingText,
       // Idle release must wait for background children and held wakes after parent settlement.
       hasPendingBackgroundWork: Effect.sync(() =>
         [...threads.values()].some(
