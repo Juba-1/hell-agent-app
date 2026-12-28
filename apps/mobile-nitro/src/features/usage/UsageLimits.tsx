@@ -8,6 +8,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  formatSingleAccountSpend,
   paceRemainingPercent,
   remainingPercent,
   usageLimitDisplayPercent,
@@ -216,6 +217,7 @@ function PoolWindowRow(props: {
     });
 
   const single = pool.columns.length === 1 ? pool.members[0] : undefined;
+  const spent = formatSingleAccountSpend(pool);
   const resetDetail = refill ?? (single && resetLabels(single.window, now, m)?.full);
   const summary = (
     <View layout={{ gap: 6 }}>
@@ -323,6 +325,11 @@ function PoolWindowRow(props: {
           );
         })}
       </View>
+      {spent ? (
+        <Text fontSize={12} color={theme.secondary} numberOfLines={0}>
+          {m(msg`${{ spent }} spent`)}
+        </Text>
+      ) : null}
       {resetDetail || pool.pace ? (
         <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {refill === null ? null : (
