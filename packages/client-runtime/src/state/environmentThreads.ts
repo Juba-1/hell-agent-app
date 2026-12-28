@@ -1718,7 +1718,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 .loadThread(environmentId, threadId)
                 .pipe(Effect.orElseSucceed(() => Option.none())),
             );
-          if (saved === undefined) return;
+          if (saved === undefined || saved.mayMissItems) return;
           const projection = settleTurnItems(threadId, saved.projection, latestItems);
           if (projection !== saved.projection) yield* queuePersist({ ...saved, projection });
         }),
