@@ -49,6 +49,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
+import type { CachedThreadSnapshot } from "../platform/orchestrationCache.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -176,8 +177,13 @@ function snapshotToPersist(
   projection: OrchestrationV2ThreadProjection,
   history: ThreadHistoryMeta,
   acceptsBoundedSnapshots: boolean,
-): OrchestrationV2ThreadDetailSnapshot {
-  const cursor = { snapshotSequence, ...(eventLogId === undefined ? {} : { eventLogId }) };
+  missedTurnItemTypes?: ReadonlyArray<string>,
+): CachedThreadSnapshot {
+  const cursor = {
+    snapshotSequence,
+    ...(eventLogId === undefined ? {} : { eventLogId }),
+    ...(missedTurnItemTypes === undefined ? {} : { missedTurnItemTypes }),
+  };
   // A complete bounded snapshot still proves paging support. Retain that evidence
   // so a thread that grows while closed can resume with a bounded fallback.
   if (
@@ -241,7 +247,7 @@ interface ThreadResumeSnapshot {
   readonly sequence: number;
   readonly eventLogId?: string | undefined;
   readonly persisted: boolean;
-  readonly mayMissItems?: boolean;
+  readonly missedTurnItemTypes?: ReadonlyArray<string> | undefined;
   readonly acceptsBoundedSnapshots?: boolean;
 }
 
@@ -414,11 +420,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 threadId,
                 ...safeErrorLogAttributes(error),
               }),
-              Effect.as(Option.none<Persistence.CachedThreadSnapshot>()),
+              Effect.as(Option.none<CachedThreadSnapshot>()),
             ),
           ),
         )
-      : Option.none<Persistence.CachedThreadSnapshot>();
+      : Option.none<CachedThreadSnapshot>();
   // Old bounded caches can omit a pending question's card; replay alone cannot restore it.
   const cached = Option.filter(
     loaded,
@@ -450,16 +456,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const lastSequence = yield* SubscriptionRef.make(initialSequence);
   // Read and written with `lastSequence`: the server checks the two together on a resume.
   let eventLogId = retained ? retained.eventLogId : Option.getOrUndefined(cached)?.eventLogId;
-  // Until a snapshot replaces such a copy it is not saved again: that would mark it complete.
-  let mayMissItems = retained
-    ? retained.mayMissItems === true
-    : Option.getOrUndefined(cached)?.mayMissItems === true;
+  // Set until the server has checked for them or a snapshot replaces the copy.
+  let missedTurnItemTypes = (retained ?? Option.getOrUndefined(cached))?.missedTurnItemTypes;
   let committed: ThreadResumeSnapshot = {
     state: initialState,
     sequence: initialSequence,
     eventLogId,
     persisted: retained?.persisted ?? Option.isSome(cached),
-    mayMissItems,
+    missedTurnItemTypes,
     acceptsBoundedSnapshots: canLoadHistory,
   };
   if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
@@ -486,7 +490,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       state: current,
       sequence,
       eventLogId,
-      mayMissItems,
+      missedTurnItemTypes,
       acceptsBoundedSnapshots: yield* Ref.get(acceptsBoundedSocketSnapshots),
       persisted:
         committed.persisted &&
@@ -497,18 +501,17 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       resumeCache.snapshot = (yield* isEnvironmentRegistered) ? committed : undefined;
     }
   });
-  const persistence = yield* Queue.sliding<OrchestrationV2ThreadDetailSnapshot>(1);
+  const persistence = yield* Queue.sliding<CachedThreadSnapshot>(1);
   let queuedSnapshot = Option.getOrUndefined(cached);
   let savedSnapshot = queuedSnapshot;
-  const queuePersist = (snapshot: OrchestrationV2ThreadDetailSnapshot) =>
+  const queuePersist = (snapshot: CachedThreadSnapshot) =>
     Effect.suspend(() => {
-      if (mayMissItems) return Effect.void;
       queuedSnapshot = snapshot;
       return Queue.offer(persistence, snapshot);
     });
 
   const persist = Effect.fn("EnvironmentThreadState.persist")(function* (
-    snapshot: OrchestrationV2ThreadDetailSnapshot,
+    snapshot: CachedThreadSnapshot,
   ) {
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
     if (!(yield* isEnvironmentRegistered)) return;
@@ -563,7 +566,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         if (resumeCache?.owner === owner) resumeCache.snapshot = undefined;
         return;
       }
-      if (committed.mayMissItems) return;
       const { state: current, sequence: snapshotSequence, eventLogId } = committed;
       yield* Option.match(current.data, {
         onNone: () => Effect.void,
@@ -576,6 +578,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                   projection,
                   current.history,
                   committed.acceptsBoundedSnapshots === true,
+                  committed.missedTurnItemTypes,
                 ),
               )
             : // The consumer may still be waiting out its delay; an expanded thread queues
@@ -644,7 +647,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     },
   ) {
     const replacesHistory = options?.history !== undefined || options?.resetHistory === true;
-    if (replacesHistory) mayMissItems = false;
+    if (replacesHistory) missedTurnItemTypes = undefined;
     const waiting = yield* Ref.get(awaitingCompletion);
     const sequence = yield* SubscriptionRef.get(lastSequence);
     // Atomic with concurrent history meta updates: never get-then-set the whole
@@ -687,6 +690,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           thread,
           next.history,
           yield* Ref.get(acceptsBoundedSocketSnapshots),
+          missedTurnItemTypes,
         ),
       );
     }
@@ -1125,6 +1129,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           result.projection,
           result.history,
           yield* Ref.get(acceptsBoundedSocketSnapshots),
+          missedTurnItemTypes,
         ),
       );
     }
@@ -1172,29 +1177,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   // replays them). Both run under applyLock: each batch lands wholly before or after an attempt.
   let attempt: unknown;
   let catchUp: OrchestrationV2ThreadStreamItem[] = [];
-  // Resuming first keeps live updates and a replayed deletion from waiting on the snapshot.
-  let refresh: "unused" | "running" | "done" = "unused";
-  const refreshIncompleteCopy = Effect.gen(function* () {
-    const current = yield* SubscriptionRef.get(state);
-    if (!mayMissItems) {
-      refresh = "done";
-      return;
-    }
-    if (refresh !== "unused" || current.status !== "live") return;
-    // A snapshot would drop the earlier pages the user loaded; the next cold open refreshes.
-    if (current.history.expanded || current.history.loading) return;
-    refresh = "running";
-    yield* Ref.set(forceSnapshot, true);
-    yield* Ref.set(resumingLive, true);
-    yield* Queue.offer(resubscribes, undefined);
-  });
-  // The copy can still resume, which also delivers a deletion the snapshot failed on.
-  const abandonRefresh = Effect.gen(function* () {
-    if (refresh !== "running") return false;
-    refresh = "done";
-    yield* Ref.set(forceSnapshot, false);
-    return true;
-  });
   const startAttempt = applyLock.withPermits(1)(
     Effect.sync(() => {
       attempt = undefined;
@@ -1215,6 +1197,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             completes = true;
             // Set before the held items apply, so a save of them carries the id they came with.
             eventLogId = item.eventLogId ?? eventLogId;
+            if (item.missedTurnItemTypesChecked) missedTurnItemTypes = undefined;
           }
         }
         if (catchUp.length === 0) return;
@@ -1260,7 +1243,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* Ref.set(awaitingCompletion, true);
         }
         yield* remember(items);
-        if (completes && !resyncing) yield* refreshIncompleteCopy;
       }),
     );
   });
@@ -1718,7 +1700,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 .loadThread(environmentId, threadId)
                 .pipe(Effect.orElseSucceed(() => Option.none())),
             );
-          if (saved === undefined || saved.mayMissItems) return;
+          if (saved === undefined) return;
           const projection = settleTurnItems(threadId, saved.projection, latestItems);
           if (projection !== saved.projection) yield* queuePersist({ ...saved, projection });
         }),
@@ -1931,6 +1913,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               threadId,
               ...(canResume ? { afterSequence: sequence } : {}),
               ...(canResume && eventLogId !== undefined ? { eventLogId } : {}),
+              ...(canResume && missedTurnItemTypes !== undefined ? { missedTurnItemTypes } : {}),
               requestCompletionMarker: true as const,
               ...(acceptBoundedSnapshot
                 ? {
@@ -1960,7 +1943,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             yield* Ref.set(socketOnlyOpen, false);
             return yield* Queue.offer(resubscribes, undefined);
           }
-          if (yield* abandonRefresh) return yield* Queue.offer(resubscribes, undefined);
           if (!Cause.hasDies(cause)) {
             return yield* setStreamError(new ThreadSyncError());
           }
@@ -1972,8 +1954,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* Queue.offer(resubscribes, undefined);
         }),
         onExpectedFailure: Effect.fn("EnvironmentThreadState.onExpectedFailure")(function* (cause) {
-          // An authorization failure is not retried, so it has to show.
-          if ((yield* abandonRefresh) && !isAuthorizationFailure(cause)) return;
           const retryOverHttp = !isAuthorizationFailure(cause) && (yield* failedSocketOnlyOpen);
           if (!retryOverHttp) yield* setStreamError(threadSyncError(cause));
         }),
