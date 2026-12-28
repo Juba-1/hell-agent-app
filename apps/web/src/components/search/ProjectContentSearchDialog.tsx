@@ -20,13 +20,14 @@ import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { readEnvironmentScope } from "~/state/session";
 
 import { PierreEntryIcon } from "../chat/PierreEntryIcon";
-import { CommandPaletteContent } from "../CommandPaletteContent";
+import { CommandPaletteContent, type CommandPaletteInitialInput } from "../CommandPaletteContent";
 import { ScrollArea } from "../ui/scroll-area";
 import { Toggle } from "../ui/toggle";
 import { HighlightedSearchLine } from "./HighlightedSearchLine";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface ProjectContentSearchDialogProps {
+  readonly initialInput?: CommandPaletteInitialInput | undefined;
   readonly onOpenChange: (open: boolean) => void;
 }
 
@@ -133,6 +134,7 @@ function ContentSearchMatchRow(props: {
 }
 
 function OpenContentSearchDialog(props: {
+  readonly initialInput?: CommandPaletteInitialInput | undefined;
   readonly onOpenChange: (open: boolean) => void;
   readonly target: ActiveProjectTarget;
 }) {
@@ -142,7 +144,7 @@ function OpenContentSearchDialog(props: {
   const messages = useMessages();
   const { resolvedTheme } = useTheme();
   const renderedAppearance = useRenderedAppearance();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(props.initialInput?.query ?? "");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
@@ -271,6 +273,7 @@ function OpenContentSearchDialog(props: {
       onValueChange={setQuery}
       panelSize="fill"
       testId="project-content-search"
+      pendingSelectionRef={props.initialInput?.selectionRef}
       value={query}
     >
       {showSearchStatus ? (
@@ -362,6 +365,7 @@ export function ProjectContentSearchDialog(props: ProjectContentSearchDialogProp
     <OpenContentSearchDialog
       key={`${target.environmentId}:${target.cwd}`}
       onOpenChange={props.onOpenChange}
+      initialInput={props.initialInput}
       target={target}
     />
   ) : (

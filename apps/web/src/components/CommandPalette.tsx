@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
+import type { CommandPaletteDialogProps } from "./CommandPaletteHost";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -93,6 +94,7 @@ import { preloadThreadPullRequestsPanel } from "./chat/rightPanelSurfacePreload"
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
+  use,
   useDeferredValue,
   useEffect,
   useId,
@@ -101,7 +103,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
 import type { LegendListRef } from "@legendapp/list/react";
@@ -116,10 +117,7 @@ import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTar
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { copyActiveReference, resolveActiveReferenceCopyTarget } from "../lib/copyThreadReference";
 import { moveDraftToProject } from "../lib/moveDraftToProject";
-import {
-  queueWorkspaceFocusFromPalette,
-  restoreWorkspaceFocusFromPalette,
-} from "../lib/workspaceFocus";
+import { queueWorkspaceFocusFromPalette } from "../lib/workspaceFocus";
 import {
   composerPromptLink,
   copyPromptLink,
@@ -185,11 +183,7 @@ import {
   resolveProjectPathForDispatch,
 } from "@t3tools/client-runtime/state/projects";
 import { resolvePastedPath } from "@t3tools/shared/path";
-import {
-  getCommandPaletteReturnFocus,
-  useCommandPalettePopupMount,
-  useCommandPaletteStore,
-} from "../commandPaletteStore";
+import { useCommandPaletteStore } from "../commandPaletteStore";
 import {
   ISSUES_PANEL_REF,
   PULL_REQUESTS_PANEL_REF,
@@ -199,7 +193,6 @@ import {
 import { getLatestThreadForProject, sortThreads } from "@t3tools/client-runtime/state/thread-sort";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
-  cn,
   getLocalFileManagerName,
   isMacPlatform,
   isWindowsPlatform,
@@ -225,7 +218,6 @@ import {
   type CommandPaletteActionItem,
   type CommandPaletteOpenIntent,
   type CommandPaletteProject,
-  type CommandPaletteReturnContext,
   type CommandPaletteSubmenuItem,
   type CommandPaletteView,
   filterCommandPaletteGroups,
@@ -245,10 +237,9 @@ import {
   getEnvironmentBrowsePlatform,
   remoteProjectInputPlaceholder,
   reduceCommandPaletteSearchState,
-  type SearchOverlayMode,
 } from "./CommandPalette.logic";
 import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
-import { CommandPaletteContent, type PendingInputSelection } from "./CommandPaletteContent";
+import { CommandPaletteContent, type CommandPaletteInitialInput } from "./CommandPaletteContent";
 import {
   selectCommandPaletteClientSettings,
   useEnvironmentLookups,
@@ -294,11 +285,10 @@ import { openUseInAnotherApp } from "./mcp/useInAnotherAppDialogStore";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
-import { CommandDialogPopup, CommandFooterAction } from "./ui/command";
+import { CommandFooterAction } from "./ui/command";
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
-import { useComposerHandleContext } from "../composerHandleContext";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { projectHasReadyProvider } from "@t3tools/client-runtime/state/new-thread-project";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
@@ -350,82 +340,26 @@ function isRunningCustomFrontend(): boolean {
   return runningCustomFrontend;
 }
 
-function CommandPalettePopupMountMarker() {
-  useCommandPalettePopupMount();
-  return null;
+type PaletteViewProps = CommandPaletteDialogProps & {
+  readonly initialInput: CommandPaletteInitialInput;
+};
+
+export default function CommandPaletteViews(
+  props: PaletteViewProps & {
+    readonly composition: Promise<void> | undefined;
+  },
+) {
+  if (props.composition) use(props.composition);
+  if (props.mode === "files")
+    return <ProjectFilePicker setOpen={props.setOpen} initialInput={props.initialInput} />;
+  if (props.mode === "content")
+    return (
+      <ProjectContentSearchDialog onOpenChange={props.setOpen} initialInput={props.initialInput} />
+    );
+  return <OpenCommandPaletteDialog {...props} />;
 }
 
-export function CommandPaletteDialog(props: {
-  readonly mode: SearchOverlayMode;
-  readonly session: number;
-  readonly openIntent: CommandPaletteOpenIntent | null;
-  readonly setOpen: (open: boolean) => void;
-  readonly openChildSearch: (
-    mode: "files" | "content",
-    context: CommandPaletteReturnContext,
-  ) => void;
-  readonly initialContext: CommandPaletteReturnContext | undefined;
-  readonly submenuEscapeRef: RefObject<(() => boolean) | null>;
-}) {
-  const gt = useGT();
-  const composerHandleRef = useComposerHandleContext();
-
-  return (
-    <CommandDialogPopup
-      aria-label={
-        props.mode === "files"
-          ? gt`File picker`
-          : props.mode === "content"
-            ? gt`Search project contents`
-            : gt`Command palette`
-      }
-      className={cn("overflow-hidden", props.mode === "content" && "h-105")}
-      data-command-palette="true"
-      data-palette-mode={props.mode}
-      data-testid="command-palette"
-      finalFocus={() => {
-        if (restoreWorkspaceFocusFromPalette()) return false;
-        const returnFocus = getCommandPaletteReturnFocus();
-        if (returnFocus === false) return false;
-        const composer = composerHandleRef?.current;
-        // Behind the Settings modal the composer is inert and cannot take focus.
-        if (!composer || document.querySelector("[data-app-modal]")) return returnFocus;
-        composer.focusAtEnd();
-        return false;
-      }}
-      onBackdropPointerDown={() => {
-        props.setOpen(false);
-      }}
-    >
-      <CommandPalettePopupMountMarker />
-      {props.mode === "files" ? (
-        <ProjectFilePicker setOpen={props.setOpen} />
-      ) : props.mode === "content" ? (
-        <ProjectContentSearchDialog onOpenChange={props.setOpen} />
-      ) : (
-        <OpenCommandPaletteDialog
-          key={props.session}
-          openIntent={props.openIntent}
-          setOpen={props.setOpen}
-          openChildSearch={props.openChildSearch}
-          initialContext={props.initialContext}
-          submenuEscapeRef={props.submenuEscapeRef}
-        />
-      )}
-    </CommandDialogPopup>
-  );
-}
-
-function OpenCommandPaletteDialog(props: {
-  readonly openIntent: CommandPaletteOpenIntent | null;
-  readonly setOpen: (open: boolean) => void;
-  readonly openChildSearch: (
-    mode: "files" | "content",
-    context: CommandPaletteReturnContext,
-  ) => void;
-  readonly initialContext: CommandPaletteReturnContext | undefined;
-  readonly submenuEscapeRef: RefObject<(() => boolean) | null>;
-}) {
+function OpenCommandPaletteDialog(props: PaletteViewProps) {
   const gt = useGT();
   const messages = useMessages();
   const router = useRouter();
@@ -465,8 +399,8 @@ function OpenCommandPaletteDialog(props: {
   const [searchState, dispatchSearch] = useReducer(reduceCommandPaletteSearchState, null, () => {
     const view = props.initialContext ? null : openIntentView(props.openIntent, messages);
     return view
-      ? { query: "", views: [{ view, parentQuery: "" }] }
-      : createCommandPaletteSearchState(initialSearch.query);
+      ? { query: props.initialInput.query ?? "", views: [{ view, parentQuery: "" }] }
+      : createCommandPaletteSearchState(props.initialInput.query ?? initialSearch.query);
   });
   const { query, views: viewStack } = searchState;
   const viewGeneration = useRef(0);
@@ -483,7 +417,7 @@ function OpenCommandPaletteDialog(props: {
   // A pushed view drops the typed highlight until the user moves it again.
   const highlightClearedRef = useRef(viewStack.length > 0);
   // Entering or leaving browse mode remounts the input; carry the caret across it.
-  const remountSelectionRef = useRef<PendingInputSelection | null>(null);
+  const remountSelectionRef = props.initialInput.selectionRef;
   function clearTypedHighlight(): void {
     highlightClearedRef.current = true;
     setHighlightedItemValue(null);
