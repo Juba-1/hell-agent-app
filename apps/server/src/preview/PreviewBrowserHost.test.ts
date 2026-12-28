@@ -16,8 +16,6 @@ const LDD_IN_BARE_DEBIAN = `\tlinux-vdso.so.1 (0x00007ffd2d1f8000)
 \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0c1b4c0000)
 `;
 
-// Chrome's own abort on Ubuntu 26.04 with unprivileged user namespaces restricted.
-
 const LOADER_ERROR =
   "chrome-headless-shell: error while loading shared libraries: libglib-2.0.so.0: cannot open shared object file: No such file or directory";
 
@@ -30,17 +28,19 @@ const hostReporting = (output: { readonly version: string; readonly ldd: string 
         readonly args: ReadonlyArray<string>;
       };
       commands.push([name, ...args].join(" "));
+      const text = name === "ldd" ? output.ldd : output.version;
+      const code = ChildProcessSpawner.ExitCode(text === LOADER_ERROR ? 127 : 0);
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+        exitCode: Effect.succeed(code),
+        exitStatus: Effect.succeed({ _tag: "Exited", code }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
         stdin: Sink.drain,
         stdout: Stream.empty,
         stderr: Stream.empty,
-        all: Stream.make(new TextEncoder().encode(name === "ldd" ? output.ldd : output.version)),
+        all: Stream.make(new TextEncoder().encode(text)),
         getInputFd: () => Sink.drain,
         getOutputFd: () => Stream.empty,
       });
@@ -77,11 +77,25 @@ describe("diagnoseLaunchFailure", () => {
     Effect.gen(function* () {
       const { error } = yield* diagnose({
         platform: "linux",
+        // Chrome's own abort on Ubuntu 26.04 with unprivileged user namespaces restricted.
         output: PreviewBrowserHost.NO_SANDBOX_SIGNATURE,
         ldd: "",
       });
       expect(error).toBeInstanceOf(PreviewBrowserHost.PreviewBrowserSandboxError);
       expect(error?.message).toContain("Run `sudo t3 browser setup` on the host");
+    }),
+  );
+
+  it.effect("skips ldd when the browser can print its version", () =>
+    Effect.gen(function* () {
+      const { error, commands } = yield* diagnose({
+        platform: "linux",
+        output: "",
+        version: "Chromium 159.0.8154.112",
+        ldd: LDD_IN_BARE_DEBIAN,
+      });
+      expect(error).toBeUndefined();
+      expect(commands).toEqual([expect.stringMatching(/ --version$/)]);
     }),
   );
 
