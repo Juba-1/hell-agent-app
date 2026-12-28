@@ -184,6 +184,7 @@ import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as GitRemoteEnvironment from "./vcs/GitRemoteEnvironment.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
@@ -1025,8 +1026,14 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   ),
   Layer.provideMerge(ServerLifecycleEvents.layer),
   // GitVcsDriver.layer is memoized and some of its build sites live outside this file, so the
-  // fetch interval goes in context here, before the first build captures it.
-  Layer.provideMerge(VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings))),
+  // fetch interval goes in context here, before the first build captures it. So does what the
+  // source control drivers hand Git, which both sides must share.
+  Layer.provideMerge(
+    Layer.merge(
+      VcsAutomaticFetchInterval.layer.pipe(Layer.provide(layerServerSettings)),
+      GitRemoteEnvironment.layer,
+    ),
+  ),
   Layer.provide(NetService.layer),
 );
 
