@@ -1131,13 +1131,7 @@ function fetchFailureDetail(stderr: string): string | undefined {
   ) {
     return "Git could not authenticate with the remote. Check Git credentials or SSH access on the server, then retry.";
   }
-  if (
-    lines.some((line) =>
-      /^(?:(?:fatal: |ssh: )?Could not resolve host(?:name)?\b|fatal: unable to access .+: (?:Could not resolve host|Failed to connect)\b|ssh: connect to host \S+ port \d+: (?:Connection timed out|Connection refused|Network is unreachable)\b)/i.test(
-        line,
-      ),
-    )
-  ) {
+  if (isRemoteUnreachable(lines)) {
     return "Git could not reach the remote. Check the server's network connection and remote host, then retry.";
   }
   if (
@@ -1156,6 +1150,24 @@ function fetchFailureDetail(stderr: string): string | undefined {
     return "Git found a broken local ref. Check the local repository on the server for a damaged or stray ref, then retry.";
   }
   return undefined;
+}
+
+function isRemoteUnreachable(lines: ReadonlyArray<string>): boolean {
+  return lines.some((line) =>
+    /^(?:(?:fatal: |ssh: )?Could not resolve host(?:name)?\b|fatal: unable to access .+: (?:Could not resolve host|Failed to connect)\b|ssh: connect to host \S+ port \d+: (?:Connection timed out|Connection refused|Network is unreachable)\b)/i.test(
+      line,
+    ),
+  );
+}
+
+// A later fetch can succeed with nothing changed on the server: the network or the remote
+// was down. Credentials, a missing repository and local ref trouble need someone to act.
+function isTemporaryFetchFailure(stderr: string): boolean {
+  return (
+    isRemoteUnreachable(stderr.split(/\r?\n/).map((line) => line.trim())) ||
+    isHttpTransferFailure(stderr) ||
+    isSshConnectionDrop(stderr)
+  );
 }
 
 // Git 2.53+ reports ref races as fetching-ref failures; older versions say cannot lock ref.
@@ -6537,7 +6549,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             cwd,
             [...diffCached, "--name-status"],
             { env, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES },
-          ).pipe(Effect.map((stdout) => stdout.trim()));
+          ).pipe(Effect.map((stdout) => stdout.replace(/\n$/, "")));
           if (stagedSummary.length === 0) {
             // Like git commit, a merge resolved to HEAD's tree still records its merge commit.
             const mergeHeadPath = yield* runGitStdout(
@@ -12265,6 +12277,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   args,
                 }),
                 detail: fetchFailureDetail(result.stderr) ?? options.fallbackErrorDetail,
+                ...(isTemporaryFetchFailure(result.stderr) ? { retryable: true } : {}),
                 ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
                 stdoutLength: result.stdout.length,
                 stderrLength: result.stderr.length,
@@ -12304,6 +12317,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         args: scopedArgs,
       }),
       detail: fetchFailureDetail(result.stderr) ?? options.fallbackErrorDetail,
+      ...(isTemporaryFetchFailure(result.stderr) ? { retryable: true } : {}),
       ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
       stdoutLength: result.stdout.length,
       stderrLength: result.stderr.length,
