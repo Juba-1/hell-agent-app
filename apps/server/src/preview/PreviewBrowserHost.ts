@@ -17,6 +17,10 @@ const ROOT_SANDBOX_SIGNATURE = "Running as root without --no-sandbox";
 export const sandboxDisabled = (env: Readonly<Record<string, string | undefined>>) =>
   env.T3CODE_SERVER_BROWSER_SANDBOX === "0";
 
+/** A browser the host supplies. T3 neither downloads one nor manages this one's sandbox or libraries. */
+export const configuredBrowser = (env: Readonly<Record<string, string | undefined>>) =>
+  env.T3CODE_BROWSER_PATH?.trim() || undefined;
+
 export class PreviewBrowserPathError extends Schema.TaggedError<PreviewBrowserPathError>()(
   "PreviewBrowserPathError",
   {},
@@ -49,31 +53,19 @@ export const resolveExecutable = Effect.fn("PreviewBrowserHost.resolveExecutable
 /** Set on Ubuntu 23.10+: unprivileged user namespaces need an AppArmor profile. */
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
+export const APPARMOR_PROFILE_PATH = "/etc/apparmor.d/t3-chrome-headless-shell";
+
 /** Match Ubuntu's Chrome profile; unconfined adds nothing beyond userns. */
-const appArmorProfile = (name: string, target: string) => ({
-  path: `/etc/apparmor.d/${name}`,
-  content: `# Written by \`t3 browser setup\`: lets T3 Code's headless browser use Chrome's sandbox.
+export const APPARMOR_PROFILE = `# Written by \`t3 browser setup\`: lets T3 Code's headless browser use Chrome's sandbox.
 abi <abi/4.0>,
 include <tunables/global>
 
-profile ${name} ${target} flags=(unconfined) {
+profile t3-chrome-headless-shell /**/tools/chrome-headless-shell/*/*/chrome-headless-shell flags=(unconfined) {
   userns,
 
-  include if exists <local/${name}>
+  include if exists <local/t3-chrome-headless-shell>
 }
-`,
-});
-
-export const DEFAULT_PROFILE = appArmorProfile(
-  "t3-chrome-headless-shell",
-  "/**/tools/chrome-headless-shell/*/*/chrome-headless-shell",
-);
-
-export const browserConfig = (env: NodeJS.ProcessEnv) => {
-  const configured = env.T3CODE_BROWSER_PATH?.trim() || undefined;
-  // T3's profile only covers the browser it installs.
-  return { configured, profile: configured ? undefined : DEFAULT_PROFILE };
-};
+`;
 
 /** Ubuntu 24.04 and Debian 13 use some t64 library names; choose names available through apt. */
 export const DEBIAN_PACKAGES: ReadonlyArray<ReadonlyArray<string>> = [
@@ -132,7 +124,6 @@ export class PreviewBrowserRootError extends Schema.TaggedError<PreviewBrowserRo
 
 export const PreviewBrowserHostError = Schema.Union([
   PreviewBrowserPathError,
-  PreviewBrowserUnusableError,
   PreviewBrowserSandboxError,
   PreviewBrowserLibrariesError,
   PreviewBrowserRootError,
@@ -149,13 +140,14 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
     readonly setupCommand: string;
   }) {
     if (input.output.includes(ROOT_SANDBOX_SIGNATURE)) return new PreviewBrowserRootError();
-    const { configured, profile } = browserConfig(yield* HostProcess.Environment);
+    const setupCommand = configuredBrowser(yield* HostProcess.Environment)
+      ? null
+      : input.setupCommand;
     if (input.output.includes(NO_SANDBOX_SIGNATURE)) {
       // Playwright reports Chrome's refusal to sandbox as root as a sandbox failure too.
-      if ((yield* HostProcess.UserId) === 0) return new PreviewBrowserRootError();
-      return new PreviewBrowserSandboxError({
-        setupCommand: profile ? input.setupCommand : null,
-      });
+      return (yield* HostProcess.UserId) === 0
+        ? new PreviewBrowserRootError()
+        : new PreviewBrowserSandboxError({ setupCommand });
     }
     if ((yield* HostProcess.Platform) !== "linux") return undefined;
     const libraries = yield* missingLibraries(input.executable).pipe(
@@ -163,10 +155,7 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
     );
     return libraries.length === 0
       ? undefined
-      : new PreviewBrowserLibrariesError({
-          setupCommand: configured ? null : input.setupCommand,
-          libraries,
-        });
+      : new PreviewBrowserLibrariesError({ setupCommand, libraries });
   },
 );
 
@@ -230,9 +219,9 @@ export const usernsRestricted = Effect.gen(function* () {
 
 /** A profile on disk can still be unloaded; only a failed launch shows that without root. */
 export const sandboxBlocked = Effect.gen(function* () {
-  const { profile } = browserConfig(yield* HostProcess.Environment);
-  if (!profile) return false;
+  // T3's profile only covers the browser it installs.
+  if (configuredBrowser(yield* HostProcess.Environment)) return false;
   if (!(yield* usernsRestricted)) return false;
   const fs = yield* FileSystem.FileSystem;
-  return !(yield* fs.exists(profile.path).pipe(Effect.orElseSucceed(() => false)));
+  return !(yield* fs.exists(APPARMOR_PROFILE_PATH).pipe(Effect.orElseSucceed(() => false)));
 }).pipe(Effect.withSpan("PreviewBrowserHost.sandboxBlocked"));

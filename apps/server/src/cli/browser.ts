@@ -168,9 +168,14 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
         isRoot && !viaSudo && !PreviewBrowserHost.sandboxDisabled(env)
           ? new PreviewBrowserHost.PreviewBrowserRootError().message
           : undefined;
-      const { configured, profile } = PreviewBrowserHost.browserConfig(env);
-      // Never run a user's configured executable through sudo.
-      if (configured && !viaSudo) {
+      const configured = PreviewBrowserHost.configuredBrowser(env);
+      if (configured) {
+        // Never run a user's configured executable through sudo.
+        if (viaSudo) {
+          return yield* Console.log(
+            "Run `t3 browser setup` as the server user to check T3CODE_BROWSER_PATH.",
+          );
+        }
         if (rootWarning) return yield* Console.log(rootWarning);
         const executable = yield* PreviewBrowserHost.resolveExecutable(configured);
         const libraries = yield* PreviewBrowserHost.missingLibraries(executable);
@@ -179,13 +184,6 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
             setupCommand: null,
             libraries,
           });
-        }
-      }
-      if (!profile) {
-        if (viaSudo) {
-          return yield* Console.log(
-            "Run `t3 browser setup` as the server user to check T3CODE_BROWSER_PATH.",
-          );
         }
         return yield* Console.log(
           (yield* fontAvailable)
@@ -205,9 +203,9 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       const needsProfile = isRoot ? restricted : yield* PreviewBrowserHost.sandboxBlocked;
       const reloadHint =
         restricted && !isRoot
-          ? `\nIf the browser still reports a blocked sandbox, the AppArmor profile at ${profile.path} is not loaded. To load it, run:\n\n  ${setupCommand}\n`
+          ? `\nIf the browser still reports a blocked sandbox, the AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} is not loaded. To load it, run:\n\n  ${setupCommand}\n`
           : "";
-      const browser = configured ? Option.none() : yield* installedBrowser(baseDirPath);
+      const browser = yield* installedBrowser(baseDirPath);
       const probe = yield* Effect.result(
         Option.isSome(browser)
           ? PreviewBrowserHost.missingLibraries(browser.value)
@@ -222,7 +220,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
         if (Result.isFailure(probe)) return yield* probe.failure;
         return yield* Console.log(
           rootWarning ??
-            (configured || Option.isSome(browser)
+            (Option.isSome(browser)
               ? "This host is ready for T3's browser."
               : "Chrome's sandbox is allowed here. T3's browser installs on first use; if it then reports missing libraries, run this again.") +
               reloadHint,
@@ -232,7 +230,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       if (!isRoot) {
         if (needsProfile) {
           yield* Console.log(
-            `This host blocks the sandbox T3's browser runs in. Setup installs an AppArmor profile at ${profile.path} that allows it.`,
+            `This host blocks the sandbox T3's browser runs in. Setup installs an AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} that allows it.`,
           );
         }
         if (missing.length > 0) {
@@ -249,24 +247,32 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       if (needsProfile) {
         // An existing profile may carry an administrator's edits, so it is reloaded as is.
         const profileOnDisk = yield* fs
-          .exists(profile.path)
+          .exists(PreviewBrowserHost.APPARMOR_PROFILE_PATH)
           .pipe(Effect.orElseSucceed(() => false));
         if (!profileOnDisk) {
-          yield* fs.writeFileString(profile.path, profile.content).pipe(
-            Effect.mapError(
-              (cause) =>
-                new BrowserSetupStepError({
-                  step: `write ${profile.path}`,
-                  detail: cause.message,
-                }),
-            ),
-          );
+          yield* fs
+            .writeFileString(
+              PreviewBrowserHost.APPARMOR_PROFILE_PATH,
+              PreviewBrowserHost.APPARMOR_PROFILE,
+            )
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new BrowserSetupStepError({
+                    step: `write ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`,
+                    detail: cause.message,
+                  }),
+              ),
+            );
         }
-        yield* runStep("load the AppArmor profile", "apparmor_parser", ["-r", profile.path]);
+        yield* runStep("load the AppArmor profile", "apparmor_parser", [
+          "-r",
+          PreviewBrowserHost.APPARMOR_PROFILE_PATH,
+        ]);
         yield* Console.log(
           profileOnDisk
-            ? `Reloaded the AppArmor profile at ${profile.path} that allows Chrome's sandbox for T3's browser.`
-            : `Wrote and loaded the AppArmor profile at ${profile.path} that allows Chrome's sandbox for T3's browser.`,
+            ? `Reloaded the AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} that allows Chrome's sandbox for T3's browser.`
+            : `Wrote and loaded the AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} that allows Chrome's sandbox for T3's browser.`,
         );
       }
 

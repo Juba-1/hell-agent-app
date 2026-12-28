@@ -51,7 +51,7 @@ const runSetupAsRoot = (input: {
     ["/usr/bin/apt-get", ""],
   ]);
   if (input.profile !== undefined) {
-    files.set(PreviewBrowserHost.DEFAULT_PROFILE.path, input.profile);
+    files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
   }
   const directories = new Map([
     [BROWSER_ROOT, ["linux64"]],
@@ -122,7 +122,7 @@ const runSetupAsRoot = (input: {
     return {
       output: (yield* TestConsole.logLines).join("\n"),
       commands,
-      profile: files.get(PreviewBrowserHost.DEFAULT_PROFILE.path),
+      profile: files.get(PreviewBrowserHost.APPARMOR_PROFILE_PATH),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
       aptCacheCalls: commands.filter((command) => command.startsWith("apt-cache ")),
       audioPackages: commands
@@ -148,7 +148,7 @@ const runSetupAsRoot = (input: {
   );
 };
 
-const LOAD = `apparmor_parser -r ${PreviewBrowserHost.DEFAULT_PROFILE.path}`;
+const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
 
 it.effect("does not run a host browser or install a managed profile through sudo", () =>
   Effect.gen(function* () {
@@ -162,7 +162,7 @@ it.effect.each([
   {
     label: "writes and loads a missing profile",
     profile: undefined,
-    written: PreviewBrowserHost.DEFAULT_PROFILE.content,
+    written: PreviewBrowserHost.APPARMOR_PROFILE,
     said: "Wrote and loaded",
   },
 ])("t3 browser setup as root $label", (input) =>
@@ -178,7 +178,7 @@ it.effect.each([
 it.effect("t3 browser setup asks apt once, only about libraries with a t64 alternative", () =>
   Effect.gen(function* () {
     const result = yield* runSetupAsRoot({
-      profile: PreviewBrowserHost.DEFAULT_PROFILE.content,
+      profile: PreviewBrowserHost.APPARMOR_PROFILE,
       missingAudioLibrary: true,
     });
     expect(result.aptCacheCalls).toEqual([

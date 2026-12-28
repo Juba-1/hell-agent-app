@@ -166,7 +166,7 @@ type InstallState =
 export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
   options: PreviewBrowserOptions,
 ) {
-  const { configured } = PreviewBrowserHost.browserConfig(yield* HostProcess.Environment);
+  const configured = PreviewBrowserHost.configuredBrowser(yield* HostProcess.Environment);
   if (configured) {
     const executable = PreviewBrowserHost.resolveExecutable(configured).pipe(
       Effect.provideContext(yield* Effect.context<FileSystem.FileSystem | Path.Path>()),

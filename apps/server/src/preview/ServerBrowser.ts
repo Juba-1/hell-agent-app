@@ -666,7 +666,7 @@ const make = Effect.gen(function* () {
   let viewerResizeOrder = 0;
 
   const contextsProvider = yield* ServerBrowserContextsProvider;
-  const { configured } = PreviewBrowserHost.browserConfig(yield* HostProcess.Environment);
+  const configured = PreviewBrowserHost.configuredBrowser(yield* HostProcess.Environment);
   const chromeVersion = configured
     ? PreviewBrowserHost.browserVersion(configured)
     : Effect.succeed(PreviewBrowser.VERSION);
