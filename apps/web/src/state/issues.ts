@@ -3,13 +3,15 @@ import {
   createMergedIssueCandidatesAtoms,
   createMergedIssueListAtoms,
   type IssueCandidatesTarget,
+  resolveLinkedIssueReadMode,
   type IssueListTarget,
   type MergedIssueList,
+  type SidebarIssueSummary,
 } from "@t3tools/client-runtime/state/issues";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { IssueState, ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
 import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -22,12 +24,9 @@ export type { IssueListTarget };
 export const issueEnvironment = createIssueEnvironmentAtoms(connectionAtomRuntime);
 
 function useLinkedIssueReadMode(environmentId: EnvironmentId, enabled: boolean) {
-  return useAtomValue(environmentPresentations.serverConfigsAtom, (configs) => {
-    if (!enabled) return null;
-    const capabilities = configs.get(environmentId)?.environment.capabilities;
-    if (capabilities?.issues !== true) return null;
-    return capabilities.gitLabIssueSummaries === true ? "summary" : "detail";
-  });
+  return useAtomValue(environmentPresentations.serverConfigsAtom, (configs) =>
+    resolveLinkedIssueReadMode(configs.get(environmentId)?.environment.capabilities, enabled),
+  );
 }
 
 export function useLinkedIssueDetail(
@@ -41,17 +40,20 @@ export function useLinkedIssueDetail(
   );
 }
 
-const emptySidebarIssueState = Atom.make<IssueState | null>(null);
+const emptySidebarIssueSummary = Atom.make<SidebarIssueSummary>({
+  state: null,
+  openIndices: null,
+});
 
-export function useSidebarLinkedIssueState(
+export function useSidebarLinkedIssueSummary(
   environmentId: EnvironmentId,
   links: ReadonlyArray<ThreadIssueLink> | undefined,
 ) {
   const mode = useLinkedIssueReadMode(environmentId, Boolean(links?.length));
   const aggregate =
     links?.length && mode
-      ? issueEnvironment.sidebarState(environmentId, links, mode)
-      : emptySidebarIssueState;
+      ? issueEnvironment.sidebarSummary(environmentId, links, mode)
+      : emptySidebarIssueSummary;
   return useAtomValue(aggregate);
 }
 

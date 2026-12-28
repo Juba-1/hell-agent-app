@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
 import {
   ISSUE_SUMMARY_BATCH_LIMIT,
   IssueListResult,
@@ -279,7 +280,62 @@ export function createIssueCommentPager<E>(
 
 const SIDEBAR_PENDING_DETAILS = 4;
 
-type LinkedIssueMode = "summary" | "detail";
+export type LinkedIssueReadMode = "summary" | "detail";
+
+export function resolveLinkedIssueReadMode(
+  capabilities:
+    | Pick<ExecutionEnvironmentCapabilities, "issues" | "gitLabIssueSummaries">
+    | undefined,
+  enabled: boolean,
+): LinkedIssueReadMode | null {
+  if (!enabled || capabilities?.issues !== true) return null;
+  return capabilities.gitLabIssueSummaries === true ? "summary" : "detail";
+}
+
+export interface SidebarIssueSummary {
+  readonly state: IssueState | null;
+  /** Indices of linked issues whose live state is open; null while any state is still unknown. */
+  readonly openIndices: ReadonlyArray<number> | null;
+}
+
+export function summarizeSidebarIssueStates(
+  states: ReadonlyArray<IssueState | null>,
+): SidebarIssueSummary {
+  let missing = false;
+  let first: IssueState | undefined;
+  let incomplete: IssueState | undefined;
+  let open: IssueState | undefined;
+  const openIndices: number[] = [];
+  for (const [index, state] of states.entries()) {
+    if (state === null) {
+      missing = true;
+      continue;
+    }
+    if (state.category === "open") {
+      open ??= state;
+      openIndices.push(index);
+    } else {
+      first ??= state;
+      if (state.closeReason && state.closeReason !== "completed") incomplete ??= state;
+    }
+  }
+  return missing
+    ? { state: open ?? null, openIndices: null }
+    : { state: open ?? incomplete ?? first ?? null, openIndices };
+}
+
+export function visibleLinkedIssues(
+  issues: ReadonlyArray<ThreadIssueLink>,
+  openIndices: ReadonlyArray<number> | null,
+): ReadonlyArray<ThreadIssueLink> {
+  if (openIndices === null) return issues;
+  const visible: ThreadIssueLink[] = [];
+  for (const index of openIndices) {
+    const issue = issues[index];
+    if (issue !== undefined) visible.push(issue);
+  }
+  return visible;
+}
 
 type IssueListRefreshMode = "manual" | "background";
 
@@ -417,41 +473,35 @@ export function createIssueEnvironmentAtoms<R, E>(
       );
     }),
   });
-  const queryForLink = (input: IssueRef, mode: LinkedIssueMode) =>
+  const queryForLink = (input: IssueRef, mode: LinkedIssueReadMode) =>
     mode === "summary" && input.tracker === "gitlab" ? summary : detail;
 
   const sidebarStates = Atom.family((key: string) => {
     const [environmentId, refs, mode] = JSON.parse(key) as [
       EnvironmentId,
       IssueRef[],
-      LinkedIssueMode,
+      LinkedIssueReadMode,
     ];
     const queries: Array<ReturnType<typeof summary | typeof detail>> = [];
-    return Atom.make((get): IssueState | null => {
-      let pending = 0;
-      let missing = false;
-      let first: IssueState | undefined;
-      let incomplete: IssueState | undefined;
-      // The first open link decides the badge. Stay subscribed through it so closing
-      // it resumes the scan. Only full details need a window: summaries already batch.
+    return Atom.make((get): SidebarIssueSummary => {
+      let pendingDetails = 0;
+      const states: Array<IssueState | null> = [];
+      // Every link's live state decides whether it still counts; the first open one still
+      // decides the badge state. Only full details need a window: summaries already batch.
       for (const [index, ref] of refs.entries()) {
         const query = queryForLink(ref, mode);
         queries[index] ??= query({ environmentId, input: ref }, "sidebar");
         const result = get(queries[index]);
-        const state = selectEnvironmentQueryData(result)?.state;
-        if (state?.category === "open") return state;
-        if (state === undefined) {
-          missing = true;
-          if (query === detail && AsyncResult.isInitial(result)) {
-            pending++;
-            if (pending === SIDEBAR_PENDING_DETAILS) return null;
+        const state = selectEnvironmentQueryData(result)?.state ?? null;
+        if (state === null && query === detail && AsyncResult.isInitial(result)) {
+          pendingDetails++;
+          if (pendingDetails === SIDEBAR_PENDING_DETAILS) {
+            return { state: summarizeSidebarIssueStates(states).state, openIndices: null };
           }
-        } else {
-          first ??= state;
-          if (state.closeReason && state.closeReason !== "completed") incomplete ??= state;
         }
+        states.push(state);
       }
-      return missing ? null : (incomplete ?? first ?? null);
+      return summarizeSidebarIssueStates(states);
     });
   });
   const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
@@ -533,13 +583,13 @@ export function createIssueEnvironmentAtoms<R, E>(
     linked: (
       environmentId: EnvironmentId,
       link: ThreadIssueLink,
-      mode: LinkedIssueMode,
+      mode: LinkedIssueReadMode,
       mountScope?: string,
     ) => queryForLink(link, mode)({ environmentId, input: detailRef(link) }, mountScope),
-    sidebarState: (
+    sidebarSummary: (
       environmentId: EnvironmentId,
       links: ReadonlyArray<ThreadIssueLink>,
-      mode: LinkedIssueMode,
+      mode: LinkedIssueReadMode,
     ) => sidebarStates(JSON.stringify([environmentId, links.map(detailRef), mode])),
     /** Marks a detail atom so its next read skips the server's shared copy of the issue. */
     oweDetailRefresh: owe,

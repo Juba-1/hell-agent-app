@@ -2,6 +2,7 @@ import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { ThreadGroupTint } from "./ThreadGroupEditSheet.tsx";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { issueChoiceLabels } from "@t3tools/client-runtime/issue-presentation";
+import { visibleLinkedIssues } from "@t3tools/client-runtime/state/issues";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import {
@@ -57,6 +58,7 @@ import {
 } from "@t3tools/client-runtime/thread-row-layout";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { themeColorWithAlpha } from "@t3tools/shared/mobileTheme";
@@ -77,6 +79,7 @@ import type { DetailRoutes } from "../../routes.ts";
 import { beginNewChat, updateNewChat } from "../../state/newChat.ts";
 import { threadHandoffEnvironment } from "../../state/peerLinks.ts";
 import { projectEnvironment } from "../../state/projects.ts";
+import { useSidebarLinkedIssueSummary } from "../../state/forge.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import { environmentServerConfigsAtom, useNowAfter } from "../../state/threadList.ts";
@@ -750,6 +753,8 @@ interface ThreadCardProps {
   readonly outline?: ThreadGroupRow | undefined;
   /** The card's colors on its surface; the screen's when omitted. */
   readonly tone?: ThreadRowTone;
+  /** Overrides the linked issues drawn in the card; used when closed issues are filtered out. */
+  readonly issues?: ReadonlyArray<ThreadIssueLink> | undefined;
   /** Omitted for a sample in the Thread rows preview: its badges and status do nothing. */
   readonly live?: ThreadCardLive;
   /** Replaces the project icon in place (multi-select checkbox without shifting titles). */
@@ -782,6 +787,7 @@ const SLIM_ISSUES_TOKEN = { id: "issues", form: null, key: "issues" } as const;
 /** Only the issue fields are read; a slim row draws everything else itself. */
 function slimIssuesContent(
   thread: EnvironmentThreadShell,
+  issues: ReadonlyArray<ThreadIssueLink> | undefined,
   issueAction: (() => void) | undefined,
   tone: ThreadRowTone,
 ): ThreadRowItemContent {
@@ -792,7 +798,7 @@ function slimIssuesContent(
     project: null,
     projectDisplayName: null,
     branch: null,
-    issues: thread.issues,
+    issues,
     issueAction,
     pr: null,
     environmentLabel: null,
@@ -870,7 +876,7 @@ export function threadCardLines(props: ThreadCardProps, theme: Theme, m: Message
         projectIconFallbacks: context.projectIconFallbacks,
         branch: thread.branch,
         isWorktree: !project?.isScratch && Boolean(thread.worktreePath?.trim()),
-        issues: thread.issues,
+        issues: props.issues ?? thread.issues,
         issueAction: live?.onOpenIssues,
         pr:
           pr === null
@@ -1276,6 +1282,8 @@ function ThreadListRowView(props: ThreadRowData) {
   const splitRole = useSplitRole();
   const { item, context } = props;
   const { thread, variant } = item.item;
+  const issueSummary = useSidebarLinkedIssueSummary(thread.environmentId, thread.issues);
+  const visibleIssues = visibleLinkedIssues(thread.issues ?? [], issueSummary.openIndices);
   const snoozedRow = item.item.snoozed;
   const project = context.project;
   const canOperate = context.canOperate;
@@ -1598,7 +1606,7 @@ function ThreadListRowView(props: ThreadRowData) {
     // The thread screen's readers hold the subscription by then.
     setTimeout(release, 1000);
   };
-  const firstIssue = thread.issues?.[0];
+  const firstIssue = visibleIssues[0];
   const openIssue = (issue: NonNullable<typeof firstIssue>) =>
     navigation.push("Issue", {
       environmentId: thread.environmentId,
@@ -1614,7 +1622,7 @@ function ThreadListRowView(props: ThreadRowData) {
     firstIssue === undefined
       ? undefined
       : () => {
-          const issues = thread.issues ?? [];
+          const issues = visibleIssues;
           if (issues.length === 1) return openIssue(firstIssue);
           void chooseOption(
             thread.title,
@@ -1709,6 +1717,7 @@ function ThreadListRowView(props: ThreadRowData) {
               tone,
               live,
               outline,
+              issues: visibleIssues,
             },
             theme,
             m,
@@ -1730,6 +1739,7 @@ function ThreadListRowView(props: ThreadRowData) {
             context,
             tone,
             live,
+            issues: visibleIssues,
             ...(replacesProjectIcon ? { projectIconReplacement: selectionCheckbox } : {}),
           },
           theme,
@@ -1812,7 +1822,7 @@ function ThreadListRowView(props: ThreadRowData) {
         {showsSlimIssues
           ? renderThreadRowToken(
               SLIM_ISSUES_TOKEN,
-              slimIssuesContent(thread, openIssues, tone),
+              slimIssuesContent(thread, visibleIssues, openIssues, tone),
               theme,
             )
           : null}

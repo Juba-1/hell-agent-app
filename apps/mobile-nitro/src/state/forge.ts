@@ -1,8 +1,11 @@
+import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage, gitCommandErrorDetail } from "@t3tools/client-runtime/errors";
 import {
   createIssueEnvironmentAtoms,
   createMergedIssueCandidatesAtoms,
   createMergedIssueListAtoms,
+  resolveLinkedIssueReadMode,
+  type SidebarIssueSummary,
 } from "@t3tools/client-runtime/state/issues";
 import {
   createPullRequestEnvironmentAtoms,
@@ -19,6 +22,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
 import type {
   PullRequestListEntry,
   PullRequestListInput,
@@ -271,6 +275,28 @@ export function findCachedPullRequestSummary(
 }
 
 export const issues = createIssueEnvironmentAtoms(connectionAtomRuntime);
+
+const emptySidebarIssueSummary = Atom.make<SidebarIssueSummary>({
+  state: null,
+  openIndices: null,
+});
+
+export function useSidebarLinkedIssueSummary(
+  environmentId: EnvironmentId,
+  links: ReadonlyArray<ThreadIssueLink> | undefined,
+) {
+  const mode = useAtomValue(environmentPresentations.serverConfigsAtom, (configs) =>
+    resolveLinkedIssueReadMode(
+      configs.get(environmentId)?.environment.capabilities,
+      Boolean(links?.length),
+    ),
+  );
+  const aggregate =
+    links?.length && mode
+      ? issues.sidebarSummary(environmentId, links, mode)
+      : emptySidebarIssueSummary;
+  return useAtomValue(aggregate);
+}
 
 /** Components resolving this during render pass their `useMessages()` m. */
 export function formatQueryError(
