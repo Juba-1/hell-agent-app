@@ -4009,6 +4009,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         } else {
           assert.equal(projection.thread.settledOverride, "settled");
           assert.isNull(sideChat.archivedAt);
+          // A client that reconnects now still has to tell this from an automatic settle.
+          assert.isTrue((yield* threadManagement.getThreadShell(threadId))?.closesAfterRun);
         }
       }),
   );
@@ -4100,6 +4102,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       });
       yield* Deferred.await(attempted);
       assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+      // Clients read this mark to stay quiet about a completion the close is about to follow.
+      assert.isTrue((yield* threadManagement.getThreadShell(threadId))?.closesAfterRun);
 
       yield* eventSink.write({
         events: [

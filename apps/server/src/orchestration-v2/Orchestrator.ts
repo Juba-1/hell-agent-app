@@ -819,6 +819,7 @@ export interface OrchestratorV2Shape {
     readonly afterSequence?: number;
     readonly throughSequence?: number;
     readonly eventType?: OrchestrationV2DomainEvent["type"];
+    readonly reactor?: ReactorEventStream;
   }) => Stream.Stream<OrchestrationV2StoredEvent, OrchestratorV2Error>;
   readonly streamDomainEvents: Stream.Stream<OrchestrationV2DomainEvent, OrchestratorV2Error>;
   /** Unbounded like `streamDomainEvents`, replaying from `afterSequence` first. */
@@ -6655,6 +6656,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...thread,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
+            settledByOwnAgent:
+              command.byOwnAgent === true || (alreadySettled && thread.settledByOwnAgent === true)
+                ? true
+                : undefined,
             lastResultAt: null,
             // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
             limitRecovery: thread.limitRecovery
@@ -22314,6 +22319,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandId: input.commandId,
               threadId: input.threadId,
               expectedLatestRunId: input.expectedLatestRunId,
+              byOwnAgent: true,
             });
             return "applied" as const;
           }
