@@ -271,6 +271,7 @@ const Preferences = Schema.Struct({
   foldBackgroundUpdates: Schema.Boolean,
   /** Set once the Labs page's experimental-features notice is dismissed. */
   labsWarningAccepted: Schema.Boolean,
+  defaultEnvironmentId: Schema.NullOr(EnvironmentId),
   useLastProjectForNewThreads: Schema.Boolean,
   lastThreadProject: Schema.NullOr(ThreadProjectRef),
   /** The model and options last picked for a new chat, which the next one starts on. */
@@ -349,6 +350,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   boringSidebarEnabled: false,
   foldBackgroundUpdates: false,
   labsWarningAccepted: false,
+  defaultEnvironmentId: null,
   useLastProjectForNewThreads: true,
   lastThreadProject: null,
   lastModelSelection: null,
@@ -545,6 +547,7 @@ export function decodePreferences(raw: string | undefined): Preferences {
       record.labsWarningAccepted,
       DEFAULT_PREFERENCES.labsWarningAccepted,
     ),
+    defaultEnvironmentId: fieldOr(Schema.NullOr(EnvironmentId), record.defaultEnvironmentId, null),
     useLastProjectForNewThreads: boolOr(
       record.useLastProjectForNewThreads,
       DEFAULT_PREFERENCES.useLastProjectForNewThreads,

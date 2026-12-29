@@ -1,3 +1,4 @@
+import { DefaultEnvironmentSetting } from "./DefaultEnvironmentSetting";
 import {
   connectedPairingEndpoints,
   delegatableScopes,
@@ -1786,6 +1787,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
             />
           ))
         : null}
+      <DefaultEnvironmentSetting environments={environments} />
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

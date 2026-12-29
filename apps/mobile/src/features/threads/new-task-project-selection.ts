@@ -91,11 +91,14 @@ export function resolveNewTaskScratchOption(input: {
     readonly environmentId: EnvironmentId;
     readonly connectionState: EnvironmentConnectionPhase;
   }>;
+  readonly writable: ReadonlySet<EnvironmentId>;
+  readonly defaultEnvironmentId?: EnvironmentId | null;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, Pick<ServerConfig, "scratchWorkspaceRoot">>;
   readonly selectedEnvironmentId: EnvironmentId | null;
 }) {
   const offering = input.environments.filter(
     (environment) =>
+      input.writable.has(environment.environmentId) &&
       (input.serverConfigs.get(environment.environmentId)?.scratchWorkspaceRoot ?? null) !== null,
   );
   const ready = offering.filter(
@@ -107,6 +110,7 @@ export function resolveNewTaskScratchOption(input: {
   );
   const candidates = ready.length > 0 ? ready : offering;
   const environment =
+    ready.find((candidate) => candidate.environmentId === input.defaultEnvironmentId) ??
     candidates.find((candidate) => candidate.environmentId === input.selectedEnvironmentId) ??
     candidates[0];
   return environment ? { environmentId: environment.environmentId, ready: ready.length > 0 } : null;
