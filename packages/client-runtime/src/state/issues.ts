@@ -279,6 +279,7 @@ export function createIssueCommentPager<E>(
 }
 
 const SIDEBAR_PENDING_DETAILS = 4;
+const LINKED_ISSUE_REFRESH_INTERVAL_MS = 5 * 60_000;
 
 export type LinkedIssueReadMode = "summary" | "detail";
 
@@ -428,6 +429,7 @@ export function createIssueEnvironmentAtoms<R, E>(
   const summary = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:issues:summary",
     staleTimeMs: 30_000,
+    refreshIntervalMs: LINKED_ISSUE_REFRESH_INTERVAL_MS,
     execute: Effect.fnUntraced(function* (ref: IssueRef) {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const session = yield* currentSession();
@@ -458,6 +460,7 @@ export function createIssueEnvironmentAtoms<R, E>(
         }
       }),
     staleTimeMs: 30_000,
+    refreshIntervalMs: LINKED_ISSUE_REFRESH_INTERVAL_MS,
     execute: Effect.fnUntraced(function* (
       input: IssueRef,
     ): Effect.fn.Return<
