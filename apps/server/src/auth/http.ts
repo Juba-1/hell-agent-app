@@ -464,6 +464,7 @@ export const layer = HttpApiBuilder.group(
               proof
                 ? { proofKeyThumbprint: proof.thumbprint, consumeProof: proof.consume }
                 : undefined,
+              args.payload.include_websocket_ticket,
             );
           },
           traceRelayRequest,
