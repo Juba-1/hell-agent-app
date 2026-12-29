@@ -10,8 +10,8 @@ import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import {
   dropThreadContext,
   endThreadContextDrag,
-  mayBeOverPopout,
   moveThreadContextDrag as moveThreadContextDragGhost,
+  popoutAt,
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { requestCustomSnooze } from "./customSnoozeDialogStore";
@@ -2223,7 +2223,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const contextDrag =
       searchResultsListRef.current !== null ||
       pointerOutsideThreadList(point) ||
-      mayBeOverPopout(point);
+      popoutAt(point) !== null;
     const folderMove = contextDrag ? null : resolveFolderMove(point);
     const overFolder = folderMove !== null;
     const scroll = dragScrollRef.current;
@@ -2275,7 +2275,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       );
       return true;
     }
-    if (!pointerOutsideThreadList(point) && !mayBeOverPopout(point)) return false;
+    if (!pointerOutsideThreadList(point) && !popoutAt(point)) return false;
     restoreDragScroll();
     dropThreadContext(point, contextDragThreads());
     return true;
