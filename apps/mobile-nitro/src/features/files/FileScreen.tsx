@@ -1,3 +1,4 @@
+import { officeDocumentMimeType } from "@t3tools/client-runtime/file-preview";
 import type { VideoPlayerView as NativeVideoPlayerView } from "app-t3uikit";
 import { projectEntryPath } from "@t3tools/client-runtime/project-entry-path";
 import { useAtomValue } from "@effect/atom-react";
@@ -37,7 +38,7 @@ import {
 } from "../../navigation/splitView.ts";
 import { copyText } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { useAssetUrl } from "../../state/assets.ts";
+import { useAssetUrl, useShownAssetUrl } from "../../state/assets.ts";
 import { useFilesystemReadAccess } from "../../state/filesystem.ts";
 import { formatQueryError } from "../../state/forge.ts";
 import { projectEnvironment } from "../../state/projects.ts";
@@ -62,7 +63,7 @@ import { MessageMarkdown } from "../thread/MessageMarkdown.tsx";
 import { AudioFilePreview } from "./AudioFilePreview.tsx";
 import { DelimitedFilePreview } from "./DelimitedFilePreview.tsx";
 import { EpubFilePreview } from "./EpubFilePreview.tsx";
-import { FittedImage, urlMenuItems } from "./FilePreviews.tsx";
+import { FittedImage, SystemFilePreview, urlMenuItems } from "./FilePreviews.tsx";
 import { HtmlFilePreview } from "./HtmlFilePreview.tsx";
 import { ThreadFilesInspectorPane } from "./FilesScreen.tsx";
 import { PdfFilePreview } from "./PdfFilePreview.tsx";
@@ -80,7 +81,7 @@ import { isZipFile } from "./zipFile.ts";
 
 const isProjectReadFileError = Schema.is(ProjectReadFileError);
 
-type AssetViewKind = "image" | "pdf" | "video" | "audio" | "epub" | "zip";
+type AssetViewKind = "image" | "pdf" | "video" | "audio" | "epub" | "zip" | "system";
 type TextView = "text" | "markdown" | "svg" | "html";
 type FileView = AssetViewKind | TextView;
 
@@ -88,6 +89,7 @@ const IDLE_FILE_ATOM = Atom.make(AsyncResult.initial());
 
 function fileView(path: string): FileView {
   if (/\.svg$/i.test(path)) return "svg";
+  if (officeDocumentMimeType(path)) return "system";
   if (isZipFile({ name: path })) return "zip";
   const kind = filePreviewKind({ name: path });
   if (isWorkspaceImagePreviewPath(path)) return "image";
@@ -110,6 +112,14 @@ function workspaceAssetResource(
   cwd: string,
   path: string,
 ): AssetResource {
+  if (officeDocumentMimeType(path)) {
+    return {
+      _tag: "media-file",
+      threadId: threadRef.threadId,
+      path: resolveWorkspaceFilePath(path, cwd),
+      disposition: "attachment",
+    };
+  }
   const kind = filePreviewKind({ name: path });
   return {
     _tag:
@@ -245,10 +255,11 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
   const [player, setPlayer] = useState<NativeVideoPlayerView | null>(null);
   const theme = useTheme();
   const m = useMessages();
-  const url = useAssetUrl(
+  const { state: asset, refused } = useShownAssetUrl(
     props.threadRef.environmentId,
     workspaceAssetResource(props.threadRef, props.cwd, props.path),
   );
+  const url = asset._tag === "Success" ? asset.url : null;
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
       <NavigationBar
@@ -279,7 +290,13 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
           ],
         }}
       />
-      {props.view === "image" ? (
+      {refused ? (
+        <ListMessage
+          icon="exclamationmark.triangle"
+          title={m(msg("File unavailable"))}
+          detail={m(msg("Reconnect to this environment and try again."))}
+        />
+      ) : props.view === "image" ? (
         <FittedImage url={url} />
       ) : props.view === "pdf" ? (
         <PdfFilePreview url={url} />
@@ -287,6 +304,8 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
         <VideoFilePreview playerRef={setPlayer} url={url} media={{ name: props.title }} />
       ) : props.view === "audio" ? (
         <AudioFilePreview url={url} />
+      ) : props.view === "system" ? (
+        <SystemFilePreview url={url} name={props.title} />
       ) : props.view === "epub" ? (
         <EpubFilePreview url={url} name={props.title} />
       ) : (
