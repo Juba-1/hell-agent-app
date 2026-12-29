@@ -1,3 +1,4 @@
+import { RoomSettings } from "@t3tools/client-runtime/state/team-roster";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ForwardCompatibleArray,
@@ -57,6 +58,7 @@ const NewChat = Schema.Struct({
 // What a new chat's composer holds only in memory: its model and permission picks and its files,
 // whose copies live in the cache directory.
 const NewChatPicks = Schema.Struct({
+  room: Schema.optionalKey(RoomSettings),
   modelSelection: Schema.optionalKey(ModelSelection),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   attachments: Schema.Array(SavedDraftAttachment),

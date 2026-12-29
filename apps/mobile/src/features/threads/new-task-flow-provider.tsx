@@ -187,6 +187,10 @@ type NewTaskFlowContextValue = {
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly isScratchDraft: boolean;
   readonly modelOptions: ReadonlyArray<ModelOption>;
+  readonly room: import("@t3tools/client-runtime/state/team-roster").RoomSettings | undefined;
+  readonly setRoom: (
+    room: import("@t3tools/client-runtime/state/team-roster").RoomSettings | undefined,
+  ) => void;
   readonly selectedModel: ModelSelection | null;
   readonly selectedModelOption: ModelOption | null;
   readonly selectedProviderStatus: ServerProvider | null;
@@ -868,6 +872,7 @@ export function NewTaskFlowProvider(
       ),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       creation: {
+        ...(draft.room ? { room: draft.room } : {}),
         projectId: selectedProject.id,
         projectTitle: selectedProject.title,
         projectCwd: selectedProject.workspaceRoot,
@@ -1015,6 +1020,10 @@ export function NewTaskFlowProvider(
     linkedEnvironments,
     isScratchDraft,
     modelOptions,
+    room: selectedProjectDraft.room,
+    setRoom: (room) => {
+      if (selectedProjectDraftKey) updateComposerDraftSettings(selectedProjectDraftKey, { room });
+    },
     selectedModel,
     selectedModelOption,
     selectedProviderStatus,

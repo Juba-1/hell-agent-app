@@ -436,9 +436,13 @@ const launchesThread = McpToolAccess.startsThreads(
         workspaceStrategy?.type === "existing_worktree"
           ? workspaceStrategy.worktreePath
           : project?.workspaceRoot;
-      let validatedModelSelection = input.modelSelection;
-      if (!replaying && input.modelSelection !== undefined) {
-        const requestedSelection = input.modelSelection;
+      const invalidRoom = OrchestrationMcp.roomInputError(input);
+      if (invalidRoom)
+        return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: invalidRoom });
+      const validateLaunchPick = Effect.fn("mcp.validateLaunchPick")(function* (
+        requestedSelection: ModelSelection,
+      ) {
+        if (replaying) return requestedSelection;
         const { instanceId, model } = requestedSelection;
         const registry = yield* ProviderRegistry.ProviderRegistry;
         const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
@@ -482,7 +486,7 @@ const launchesThread = McpToolAccess.startsThreads(
             : { ...requestedSelection, options };
         });
         const checked = validateSelection(yield* registry.getProviders);
-        validatedModelSelection = yield* cwd === undefined
+        return yield* cwd === undefined
           ? checked
           : checked.pipe(
               Effect.catchIf(
@@ -497,7 +501,15 @@ const launchesThread = McpToolAccess.startsThreads(
                   ),
               ),
             );
-      }
+      });
+      const validatedModelSelection =
+        input.modelSelection === undefined
+          ? undefined
+          : yield* validateLaunchPick(input.modelSelection);
+      const teamMembers =
+        input.teamMembers === undefined
+          ? undefined
+          : yield* Effect.forEach(input.teamMembers, validateLaunchPick);
       // An outside caller that names no workspace follows the new-threads-in-a-worktree
       // default, as the composer does.
       const requestedStrategy =
@@ -547,6 +559,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const resolvedSelection =
         launchedModel ??
         validatedModelSelection ??
+        teamMembers?.[0] ??
         caller?.modelSelection ??
         (models
           ? resolveNewThreadModelSelection({
@@ -599,6 +612,10 @@ const launchesThread = McpToolAccess.startsThreads(
         });
       }
       const launchedFrom = McpInvocationContext.callerThread(scope);
+      const roomProviders =
+        teamMembers && !replaying
+          ? yield* (yield* ProviderRegistry.ProviderRegistry).getProviders
+          : [];
       const launch = ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -608,6 +625,18 @@ const launchesThread = McpToolAccess.startsThreads(
         ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
         ...(input.generateTitle === true ? {} : { titleRenamed: true }),
         modelSelection,
+        ...(teamMembers
+          ? {
+              teamMembers:
+                !replaying && OrchestrationMcp.isAgentCaller(scope)
+                  ? teamMembers.map((member) =>
+                      OrchestrationMcp.agentStartedSelection(member, roomProviders, cwd),
+                    )
+                  : teamMembers,
+            }
+          : {}),
+        ...(input.teamMode === undefined ? {} : { teamMode: input.teamMode }),
+        ...(input.teamMaxTurns === undefined ? {} : { teamMaxTurns: input.teamMaxTurns }),
         runtimeMode: startedRuntimeMode,
         interactionMode,
         // A worker gets its caller's tools as they are now; later changes stay with the caller.

@@ -1,4 +1,4 @@
-import { teamSpeakerLabel } from "@t3tools/client-runtime/state/team-roster";
+import { teamReplyLabel } from "@t3tools/client-runtime/state/team-roster";
 import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { useAtomValue } from "@effect/atom-react";
@@ -2234,7 +2234,7 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
   const renderedText = liveText ?? message.text;
   // Only an agent's reply holds a Codex question block; plans and reasoning stay as written.
   const shownMarkdown = useMemo(() => blankCodexQuestionFences(renderedText), [renderedText]);
-  if (renderedText.trim().length === 0 && attachments.length === 0) {
+  if (!peer && renderedText.trim().length === 0 && attachments.length === 0) {
     return null;
   }
 
@@ -2250,9 +2250,9 @@ const AssistantMessageRow = memo(function AssistantMessageRow(props: AssistantMe
       )}
       {...(enterAnimated ? { entering: FadeIn.duration(220) } : {})}
     >
-      {peer ? (
+      {peer && item ? (
         <Text className="mb-1 text-xs font-t3-medium text-foreground-muted">
-          {teamSpeakerLabel(peer, { driver: m(msg("Driver")), reviewer: m(msg("Reviewer")) })}
+          {teamReplyLabel(peer, item.status, m)}
         </Text>
       ) : null}
       {renderedText.trim().length > 0 ? (
