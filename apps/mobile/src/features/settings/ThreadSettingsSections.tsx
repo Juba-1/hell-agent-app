@@ -73,6 +73,17 @@ export function SettingsLabsRouteScreen() {
                 void savePreferences({ boringSidebarEnabled: value });
               }}
             />
+            {boringSidebarEnabled ? (
+              <SettingsSwitchRow
+                icon="circle.dashed"
+                label={gt`Working count after threads`}
+                subtitle={gt`Show how many of an open folder's threads are working after its threads instead of under its name.`}
+                value={preferences.value.boringSidebarWorkingAtEnd === true}
+                onValueChange={(value) =>
+                  void savePreferences({ boringSidebarWorkingAtEnd: value })
+                }
+              />
+            ) : null}
             <SettingsSwitchRow
               icon="paintbrush"
               label={gt`Group color background`}
@@ -81,7 +92,7 @@ export function SettingsLabsRouteScreen() {
             />
           </SettingsSection>
           <Text className="px-2 text-sm text-foreground-muted">
-            {gt`Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.`}
+            {gt`Group sidebar threads into project folders. Pinned threads stay on top, and Working, Snoozed and Settled stay below the folders.`}
           </Text>
         </View>
         <View className="gap-3">

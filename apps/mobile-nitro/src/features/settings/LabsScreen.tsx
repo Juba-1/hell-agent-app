@@ -66,6 +66,10 @@ export function LabsScreen() {
   const noticeDismissed = useAtomValue(preferencesAtom, (prefs) => prefs.labsWarningAccepted);
   const groupTint = useAtomValue(preferencesAtom, (prefs) => prefs.sidebarThreadGroupTint);
   const boringSidebarEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.boringSidebarEnabled);
+  const workingAtFolderEnd = useAtomValue(
+    preferencesAtom,
+    (prefs) => prefs.boringSidebarWorkingAtEnd,
+  );
   const foldBackgroundUpdates = useAtomValue(
     preferencesAtom,
     (prefs) => prefs.foldBackgroundUpdates,
@@ -88,7 +92,7 @@ export function LabsScreen() {
         title={m(msg("Sidebar"))}
         footer={m(
           msg(
-            "Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.",
+            "Group sidebar threads into project folders. Pinned threads stay on top, and Working, Snoozed and Settled stay below the folders.",
           ),
         )}
       >
@@ -97,6 +101,18 @@ export function LabsScreen() {
           value={boringSidebarEnabled}
           onChange={(value) => void savePreferences({ boringSidebarEnabled: value })}
         />
+        {boringSidebarEnabled ? (
+          <ToggleRow
+            title={m(msg("Working count after threads"))}
+            description={m(
+              msg(
+                "Show how many of an open folder's threads are working after its threads instead of under its name.",
+              ),
+            )}
+            value={workingAtFolderEnd}
+            onChange={(value) => void savePreferences({ boringSidebarWorkingAtEnd: value })}
+          />
+        ) : null}
         <ToggleRow
           title={m(msg("Group color background"))}
           value={groupTint}
