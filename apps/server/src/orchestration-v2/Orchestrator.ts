@@ -60,6 +60,9 @@ import {
   type OrchestrationV2TurnItem,
   isListedThreadLineage,
   sameThreadGroup,
+  sameThreadGroupIdentity,
+  threadGroupHasCycle,
+  normalizeThreadGroup,
   ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   idleCompactionOf,
@@ -2163,6 +2166,11 @@ const hasRunningDelegatedTasks = (subagents: ReadonlyArray<OrchestrationV2Subage
       isOrchestrationV2WorkActive(task.status),
   );
 
+const isOversizedGroupMonogram = (icon: ThreadGroup["icon"]): boolean =>
+  icon?.kind === "monogram" && countProjectMonogramGraphemes(icon.text, graphemeSegmenter()) > 2;
+const hasOversizedGroupMonogram = (group: ThreadGroup): boolean =>
+  isOversizedGroupMonogram(group.icon) ||
+  (group.parents?.some((parent) => isOversizedGroupMonogram(parent.icon)) ?? false);
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
@@ -5417,7 +5425,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadGroupsEnabled && launcher !== undefined && !launcher.group
         ? newGroupFor(launcher)
         : undefined;
-    const group = threadGroupsEnabled ? (command.group ?? launcher?.group ?? madeGroup) : undefined;
+    const requestedGroup = threadGroupsEnabled
+      ? (command.group ?? launcher?.group ?? madeGroup)
+      : undefined;
+    if (requestedGroup !== undefined) {
+      if (threadGroupHasCycle(requestedGroup)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Thread group ancestry cannot contain cycles.",
+        });
+      }
+      if (hasOversizedGroupMonogram(requestedGroup)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Group monograms must contain at most two characters.",
+        });
+      }
+    }
+    const group = requestedGroup === undefined ? undefined : normalizeThreadGroup(requestedGroup);
     // An awake launcher keeps its group awake, so an ordinary launch reads no other member.
     const launcherIsAwake =
       launcher !== undefined &&
@@ -5988,9 +6015,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (command.type === "thread.group.set") {
-      // Older clients drop the icon, so the membership check reads only id and name.
-      const sameGroup = (group: ThreadGroup | null | undefined) =>
-        group?.id === thread.group?.id && group?.name === thread.group?.name;
       // Clients hide groups while the setting is off. This refuses one that still writes.
       if (!(yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled) {
         return yield* new OrchestratorDispatchError({
@@ -5999,24 +6023,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Thread groups is off on this machine. Turn it on in its Settings → Labs.",
         });
       }
-      if (command.expectedGroup !== undefined && !sameGroup(command.expectedGroup)) {
+      // Older clients drop icons and parents; allow legacy flat expectations when id and name match
+      // while preserving ancestry conflict detection for ancestry-aware clients.
+      const legacyExpectedMatches =
+        command.expectedGroup !== null &&
+        command.expectedGroup !== undefined &&
+        command.expectedGroup.parents === undefined &&
+        thread.group !== null &&
+        thread.group !== undefined &&
+        command.expectedGroup.id === thread.group.id &&
+        command.expectedGroup.name === thread.group.name;
+      if (
+        command.expectedGroup !== undefined &&
+        !legacyExpectedMatches &&
+        !sameThreadGroupIdentity(command.expectedGroup, thread.group)
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: "The thread group changed. Review its membership and try again.",
         });
       }
-      if (
-        command.group?.icon?.kind === "monogram" &&
-        countProjectMonogramGraphemes(command.group.icon.text, graphemeSegmenter()) > 2
-      ) {
+      if (command.group !== null && threadGroupHasCycle(command.group)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Thread group ancestry cannot contain cycles.",
+        });
+      }
+      if (command.group !== null && hasOversizedGroupMonogram(command.group)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: "Group monograms must contain at most two characters.",
         });
       }
-      if (sameThreadGroup(command.group, thread.group)) return;
+      const preserveParents =
+        command.group !== null &&
+        command.group.parents === undefined &&
+        thread.group !== null &&
+        thread.group !== undefined &&
+        command.group.id === thread.group.id &&
+        (thread.group.parents?.length ?? 0) > 0 &&
+        (command.expectedGroup === undefined ||
+          (command.expectedGroup !== null && command.expectedGroup.parents === undefined));
+      const effectiveGroup =
+        command.group === null
+          ? null
+          : normalizeThreadGroup(
+              preserveParents
+                ? { ...command.group, parents: thread.group!.parents }
+                : command.group,
+            );
+      if (sameThreadGroup(effectiveGroup, thread.group)) return;
     }
     if (
       command.type === "thread.metadata.update" &&
@@ -6764,12 +6823,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.tool-overrides.set":
           return { ...thread, toolOverrides: command.toolOverrides };
-        case "thread.group.set":
+        case "thread.group.set": {
+          const preserveParents =
+            command.group !== null &&
+            command.group.parents === undefined &&
+            thread.group !== null &&
+            thread.group !== undefined &&
+            command.group.id === thread.group.id &&
+            (thread.group.parents?.length ?? 0) > 0 &&
+            (command.expectedGroup === undefined ||
+              (command.expectedGroup !== null && command.expectedGroup.parents === undefined));
+          const group =
+            command.group === null
+              ? null
+              : normalizeThreadGroup(
+                  preserveParents
+                    ? { ...command.group, parents: thread.group!.parents }
+                    : command.group,
+                );
           return groupSnoozedUntil === null
-            ? { ...thread, group: command.group }
+            ? { ...thread, group }
             : {
                 ...thread,
-                group: command.group,
+                group,
                 snoozedUntil: groupSnoozedUntil,
                 limitRecovery: thread.limitRecovery
                   ? { ...thread.limitRecovery, snooze: false }
@@ -6777,6 +6853,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 snoozedAt: now,
                 updatedAt: now,
               };
+        }
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {

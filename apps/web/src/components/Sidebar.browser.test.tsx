@@ -39,14 +39,19 @@ import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
 import {
   readEnvironmentServerConfigLoaded,
+  readEnvironmentThreadGroupsEnabled,
   readThreadShell,
   useProjects,
   useQuietThreadShells,
   useServerConfigEnvironmentIds,
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
-import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
-import { useEnvironmentIdentities } from "../state/environments";
+import {
+  readEnvironmentScope,
+  useEnvironmentScope,
+  useEnvironmentsWithScope,
+} from "../state/session";
+import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../state/environments";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -1875,5 +1880,342 @@ describe("sidebar thread project name", () => {
     await expect
       .element(screen.getByRole("button", { name: "Thread 0, storefront" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("sidebar nested thread groups", () => {
+  it("renders 3-level nested groups with aggregate counts, parent-only intermediate groups, and collapse rules", async () => {
+    using stack = new DisposableStack();
+    const collapsedKey = "t3code:sidebar:collapsed-groups";
+    const previousCollapsed = window.localStorage.getItem(collapsedKey);
+    stack.defer(() =>
+      previousCollapsed === null
+        ? window.localStorage.removeItem(collapsedKey)
+        : window.localStorage.setItem(collapsedKey, previousCollapsed),
+    );
+    window.localStorage.removeItem(collapsedKey);
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarWorkingShelfEnabled: false });
+
+    const proj = project("t3code");
+    const rootRef = { id: "platform", name: "Platform" };
+    const midRef = { id: "backend", name: "Backend" };
+    const leafGroup = {
+      id: "auth",
+      name: "Auth",
+      parents: [rootRef, midRef],
+    };
+    const siblingLeafGroup = {
+      id: "billing",
+      name: "Billing",
+      parents: [rootRef, midRef],
+    };
+
+    const rootDirect = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("root-direct"),
+      title: "Root overview",
+      activeOrderKey: "a",
+      group: rootRef,
+    });
+    const authThread1 = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("auth-1"),
+      title: "OAuth callback fix",
+      activeOrderKey: "b",
+      group: leafGroup,
+    });
+    const authThread2 = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("auth-2"),
+      title: "Session refresh tokens",
+      activeOrderKey: "c",
+      group: leafGroup,
+    });
+    const billingThread = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("billing-1"),
+      title: "Webhook retries",
+      activeOrderKey: "d",
+      group: siblingLeafGroup,
+    });
+
+    const startThread = vi.fn().mockResolvedValue(null);
+    for (const scope of [vi.mocked(readEnvironmentScope), vi.mocked(useEnvironmentScope)]) {
+      scope.mockReturnValue(true);
+      stack.defer(() => scope.mockRestore());
+    }
+    vi.mocked(readEnvironmentThreadGroupsEnabled).mockReturnValue(true);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([proj.environmentId]);
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      rootDirect,
+      authThread1,
+      authThread2,
+      billingThread,
+    ]);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: proj.environmentId, projectId: proj.id },
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    stack.defer(() => {
+      vi.mocked(readEnvironmentThreadGroupsEnabled).mockRestore();
+      vi.mocked(useConnectedEnvironmentIds).mockRestore();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+      vi.mocked(useHandleNewThread).mockReset();
+    });
+
+    const tree = () => (
+      <SidebarProvider>
+        <div className="flex h-[700px] w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>
+    );
+
+    await using screen = await render(tree());
+
+    const headingBtn = (groupId: string) =>
+      screen.container.querySelector<HTMLButtonElement>(
+        `li:not([aria-hidden="true"]) > button[data-sidebar-row="group:active:${groupId}"]`,
+      );
+
+    await expect.poll(() => headingBtn("platform")).not.toBeNull();
+    await expect.poll(() => headingBtn("backend")).not.toBeNull();
+    await expect.poll(() => headingBtn("auth")).not.toBeNull();
+    await expect.poll(() => headingBtn("billing")).not.toBeNull();
+
+    // Parent-only intermediate group ("Backend") has 0 direct threads and aggregate count 3;
+    // root ("Platform") has aggregate count 4; "Auth" has 2.
+    expect(headingBtn("platform")!.textContent).toContain("Platform");
+    expect(headingBtn("platform")!.textContent).toContain("4");
+    expect(headingBtn("backend")!.textContent).toContain("Backend");
+    expect(headingBtn("backend")!.textContent).toContain("3");
+    expect(headingBtn("auth")!.textContent).toContain("Auth");
+    expect(headingBtn("auth")!.textContent).toContain("2");
+
+    // Keyboard tree parent wiring connects nested headings to their parent outline.
+    expect(headingBtn("backend")!.dataset.sidebarParent).toBe("group:active:platform");
+    expect(headingBtn("auth")!.dataset.sidebarParent).toBe("group:active:backend");
+
+    // Visual DOM order: root -> rootDirect -> Backend -> Auth -> auth1 -> auth2 -> Billing -> billing1.
+    const rowIds = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-sidebar-row]"),
+    ).map((el) => el.dataset.sidebarRow);
+    expect(rowIds.slice(0, 8)).toEqual([
+      "group:active:platform",
+      "local:root-direct",
+      "group:active:backend",
+      "group:active:auth",
+      "local:auth-1",
+      "local:auth-2",
+      "group:active:billing",
+      "local:billing-1",
+    ]);
+
+    // Parent-only intermediate group's actions menu still offers "New thread in group" and "New subgroup…" using descendant destinations.
+    const backendActions = screen.getByRole("button", { name: "Group actions for Backend" });
+    await userEvent.click(backendActions);
+    const newThreadInGroup = page.getByRole("menuitem", { name: "New thread in group" });
+    await expect.element(newThreadInGroup).toBeEnabled();
+    await expect.element(page.getByRole("menuitem", { name: "New subgroup…" })).toBeEnabled();
+    await expect.element(page.getByRole("menuitem", { name: "Edit group" })).toBeEnabled();
+    await userEvent.click(newThreadInGroup);
+    expect(startThread).toHaveBeenCalledWith(
+      { environmentId: proj.environmentId, projectId: proj.id },
+      { group: { id: "backend", name: "Backend", parents: [rootRef] } },
+    );
+
+    // Collapsing intermediate child ("Backend") hides grandchild headings & threads while parent & direct thread stay visible.
+    await userEvent.click(headingBtn("backend")!);
+    await expect.element(headingBtn("backend")!).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText("Root overview")).toBeInTheDocument();
+    expect(headingBtn("auth")).toBeNull();
+    expect(headingBtn("billing")).toBeNull();
+    await expect.element(screen.getByText("OAuth callback fix")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Webhook retries")).not.toBeInTheDocument();
+
+    // Re-expand Backend, then collapse root ("Platform"): all descendants hide.
+    await userEvent.click(headingBtn("backend")!);
+    await expect.poll(() => headingBtn("auth")).not.toBeNull();
+    await userEvent.click(headingBtn("platform")!);
+    await expect.element(headingBtn("platform")!).toHaveAttribute("aria-expanded", "false");
+    expect(headingBtn("backend")).toBeNull();
+    expect(headingBtn("auth")).toBeNull();
+    await expect.element(screen.getByText("Root overview")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("OAuth callback fix")).not.toBeInTheDocument();
+
+    // When a grandchild thread is the active route thread, collapsing parent keeps that active thread
+    // and its ancestor chain visible while hiding non-active siblings and non-active sibling subgroups.
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: scopeThreadRef(authThread1.environmentId, authThread1.id),
+    });
+    await screen.rerender(tree());
+    await expect.element(screen.getByText("OAuth callback fix")).toBeInTheDocument();
+    expect(headingBtn("backend")).not.toBeNull();
+    expect(headingBtn("auth")).not.toBeNull();
+    expect(headingBtn("billing")).toBeNull();
+    await expect.element(screen.getByText("Session refresh tokens")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Root overview")).not.toBeInTheDocument();
+  });
+
+  it("nests a dragged group heading onto another group heading via drag and drop", async () => {
+    using stack = new DisposableStack();
+    const collapsedKey = "t3code:sidebar:collapsed-groups";
+    const previousCollapsed = window.localStorage.getItem(collapsedKey);
+    stack.defer(() =>
+      previousCollapsed === null
+        ? window.localStorage.removeItem(collapsedKey)
+        : window.localStorage.setItem(collapsedKey, previousCollapsed),
+    );
+    window.localStorage.removeItem(collapsedKey);
+
+    const proj = project("t3code");
+    const platformGroup = { id: "platform", name: "Platform" };
+    const backendGroup = { id: "backend", name: "Backend" };
+    const parentThread = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("parent-thread"),
+      title: "Platform roadmap",
+      group: platformGroup,
+      activeOrderKey: "a0",
+    });
+    const childThread = makeThreadFixture({
+      environmentId: proj.environmentId,
+      projectId: proj.id,
+      id: ThreadId.make("child-thread"),
+      title: "API gateway",
+      group: backendGroup,
+      activeOrderKey: "a1",
+    });
+
+    const commandCalls: Array<{
+      readonly environmentId: EnvironmentId;
+      readonly input: Record<string, unknown>;
+    }> = [];
+    vi.mocked(useOrchestrationCommand).mockImplementation(
+      () =>
+        (async (arg: {
+          readonly environmentId: EnvironmentId;
+          readonly input: Record<string, unknown>;
+        }) => {
+          commandCalls.push(arg);
+          return AsyncResult.success(undefined);
+        }) as never,
+    );
+    for (const scope of [vi.mocked(readEnvironmentScope), vi.mocked(useEnvironmentScope)]) {
+      scope.mockReturnValue(true);
+      stack.defer(() => scope.mockRestore());
+    }
+    vi.mocked(useEnvironmentsWithScope).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([proj.environmentId]);
+    vi.mocked(useProjects).mockReturnValue([proj]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([parentThread, childThread]);
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([proj.environmentId]));
+    vi.mocked(readEnvironmentThreadGroupsEnabled).mockReturnValue(true);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    stack.defer(() => {
+      vi.mocked(useOrchestrationCommand).mockReset();
+      vi.mocked(useEnvironmentsWithScope).mockRestore();
+      vi.mocked(useConnectedEnvironmentIds).mockReset();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(readEnvironmentThreadGroupsEnabled).mockReset();
+      vi.mocked(useThreadRouteTarget).mockReset();
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <div className="flex h-[700px] w-72 min-w-0 flex-col overflow-hidden">
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+      </SidebarProvider>,
+    );
+
+    const parentHeading = screen.container.querySelector<HTMLLIElement>(
+      'li[data-group-id="platform"]',
+    )!;
+    const childHeading = screen.container.querySelector<HTMLLIElement>(
+      'li[data-group-id="backend"]',
+    )!;
+    await expect.element(page.elementLocator(parentHeading)).toBeVisible();
+    await expect.element(page.elementLocator(childHeading)).toBeVisible();
+
+    const startRect = childHeading.getBoundingClientRect();
+    const targetRect = parentHeading.getBoundingClientRect();
+    const pointer = (type: string, x: number, y: number, buttons: number) =>
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        isPrimary: true,
+        pointerId: 1,
+        button: 0,
+        buttons,
+        clientX: x,
+        clientY: y,
+      });
+
+    const startX = startRect.left + startRect.width / 2;
+    const startY = startRect.top + startRect.height / 2;
+    const targetY = targetRect.top + targetRect.height / 2;
+
+    await act(() => {
+      childHeading.dispatchEvent(pointer("pointerdown", startX, startY, 1));
+      // Move past dnd-kit activation distance first so DndContext activates the drag.
+      document.dispatchEvent(pointer("pointermove", startX, startY - 10, 1));
+    });
+    await act(() => {
+      document.dispatchEvent(pointer("pointermove", startX, targetY, 1));
+    });
+
+    await expect
+      .element(page.elementLocator(parentHeading))
+      .toHaveAttribute("data-nest-drop-target", "true");
+    expect(parentHeading.textContent).toContain("Nest");
+
+    await act(() => {
+      document.dispatchEvent(pointer("pointerup", startX, targetY, 0));
+    });
+
+    await expect
+      .poll(() =>
+        commandCalls.find(
+          (call) =>
+            call.input.threadId === childThread.id &&
+            typeof call.input.group === "object" &&
+            call.input.group !== null,
+        ),
+      )
+      .toEqual({
+        environmentId: proj.environmentId,
+        input: {
+          threadId: childThread.id,
+          group: {
+            id: "backend",
+            name: "Backend",
+            parents: [{ id: "platform", name: "Platform" }],
+          },
+          expectedGroup: backendGroup,
+        },
+      });
   });
 });
