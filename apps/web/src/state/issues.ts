@@ -2,16 +2,15 @@ import {
   createIssueEnvironmentAtoms,
   createMergedIssueCandidatesAtoms,
   createMergedIssueListAtoms,
+  linkedIssueSummaryTrackers,
   type IssueCandidatesTarget,
-  resolveLinkedIssueReadMode,
   type IssueListTarget,
   type MergedIssueList,
-  type SidebarIssueSummary,
 } from "@t3tools/client-runtime/state/issues";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { IssueState, ThreadIssueLink } from "@t3tools/contracts/issue";
 import * as Atom from "effect/reactivity/Atom";
 
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -23,10 +22,11 @@ export type { IssueListTarget };
 
 export const issueEnvironment = createIssueEnvironmentAtoms(connectionAtomRuntime);
 
-function useLinkedIssueReadMode(environmentId: EnvironmentId, enabled: boolean) {
-  return useAtomValue(environmentPresentations.serverConfigsAtom, (configs) =>
-    resolveLinkedIssueReadMode(configs.get(environmentId)?.environment.capabilities, enabled),
+function useLinkedIssueSummaryTrackers(environmentId: EnvironmentId, enabled: boolean) {
+  const capabilities = useAtomValue(environmentPresentations.serverConfigsAtom, (configs) =>
+    enabled ? configs.get(environmentId)?.environment.capabilities : undefined,
   );
+  return capabilities?.issues === true ? linkedIssueSummaryTrackers(capabilities) : null;
 }
 
 export function useLinkedIssueDetail(
@@ -34,26 +34,23 @@ export function useLinkedIssueDetail(
   link: ThreadIssueLink | undefined,
   mountScope?: "sidebar" | "thread-details" | "linked-items" | "sidebar-tooltip",
 ) {
-  const mode = useLinkedIssueReadMode(environmentId, link !== undefined);
+  const trackers = useLinkedIssueSummaryTrackers(environmentId, link !== undefined);
   return useEnvironmentQueryData(
-    link && mode ? issueEnvironment.linked(environmentId, link, mode, mountScope) : null,
+    link && trackers ? issueEnvironment.linked(environmentId, link, trackers, mountScope) : null,
   );
 }
 
-const emptySidebarIssueSummary = Atom.make<SidebarIssueSummary>({
-  state: null,
-  openIndices: null,
-});
+const emptySidebarIssueState = Atom.make<IssueState | null>(null);
 
-export function useSidebarLinkedIssueSummary(
+export function useSidebarLinkedIssueState(
   environmentId: EnvironmentId,
   links: ReadonlyArray<ThreadIssueLink> | undefined,
 ) {
-  const mode = useLinkedIssueReadMode(environmentId, Boolean(links?.length));
+  const trackers = useLinkedIssueSummaryTrackers(environmentId, Boolean(links?.length));
   const aggregate =
-    links?.length && mode
-      ? issueEnvironment.sidebarSummary(environmentId, links, mode)
-      : emptySidebarIssueSummary;
+    links?.length && trackers
+      ? issueEnvironment.sidebarState(environmentId, links, trackers)
+      : emptySidebarIssueState;
   return useAtomValue(aggregate);
 }
 
