@@ -22,6 +22,8 @@ Native modules in `Modules/`:
   `src/connection/cache.ts` keeps client-runtime's shell, thread and server-config records as files
   under `Library/Caches` (the RN app keeps them in SQLite), so a thread opened after a relaunch
   paints from its cached snapshot during the push. Android stubs the files as empty.
+  `T3ZstdDecoder` decodes the socket's zstd frames with the C++ and vendored zstd source of
+  `apps/mobile/modules/t3-zstd`, which `cpp/ZstdFrameDecoder.hpp` and `Vendor` link to.
 - `T3Voice`: the composer's dictation, run by client-runtime's `VoiceInputController` like
   `apps/mobile`: an `AVAudioRecorder` (16 kHz mono AAC) and Apple's on-device `SpeechTranscriber`
   (iOS 26+), copied from `apps/mobile/modules/t3-voice-transcription`. There is no server

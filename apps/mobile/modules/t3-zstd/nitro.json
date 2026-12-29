@@ -1,0 +1,26 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["t3zstd"],
+  "ios": {
+    "iosModuleName": "T3ZstdNative"
+  },
+  "android": {
+    "androidNamespace": ["t3zstd"],
+    "androidCxxLibName": "t3zstd"
+  },
+  "autolinking": {
+    "T3ZstdDecoder": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridT3ZstdDecoder"
+      }
+    },
+    "T3ZstdSocket": {
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "HybridT3ZstdSocket"
+      }
+    }
+  },
+  "ignorePaths": ["node_modules", "Vendor"]
+}
