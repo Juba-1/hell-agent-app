@@ -128,6 +128,63 @@ describe("createIssueCommentPager", () => {
       registry.dispose();
     }
   });
+
+  it("drops older pages when the detail refreshes in the background", async () => {
+    const detail = Atom.make(
+      AsyncResult.success({ comments: [comment("newest")], commentsCursor: "first-page" }),
+    );
+    const pager = createIssueCommentPager(detail);
+    const registry = AtomRegistry.make();
+    const unmount = registry.mount(pager.view);
+    const ids = () => registry.get(pager.view).comments.map(({ id }) => id);
+    const page = AsyncResult.success<IssueCommentsPage>({
+      comments: [comment("older"), comment("newest")],
+      nextCursor: "second-page",
+    });
+    try {
+      await pager.loadOlder(registry, async () => page);
+      expect(ids()).toEqual(["older", "newest"]);
+
+      registry.set(
+        detail,
+        AsyncResult.success({ comments: [comment("newest")], commentsCursor: "first-page" }),
+      );
+      expect(ids()).toEqual(["newest"]);
+      expect(registry.get(pager.view).nextCursor).toBe("first-page");
+    } finally {
+      unmount();
+      registry.dispose();
+    }
+  });
+
+  it("discards an older page that finishes after the detail snapshot changed", async () => {
+    const detail = Atom.make(
+      AsyncResult.success({ comments: [comment("newest")], commentsCursor: "first-page" }),
+    );
+    const pager = createIssueCommentPager(detail);
+    const registry = AtomRegistry.make();
+    const unmount = registry.mount(pager.view);
+    const ids = () => registry.get(pager.view).comments.map(({ id }) => id);
+    const pending = Promise.withResolvers<AtomCommandResult<IssueCommentsPage, unknown>>();
+    try {
+      const loading = pager.loadOlder(registry, () => pending.promise);
+      registry.set(
+        detail,
+        AsyncResult.success({ comments: [comment("reloaded")], commentsCursor: "first-page" }),
+      );
+      pending.resolve(
+        AsyncResult.success({
+          comments: [comment("older"), comment("newest")],
+          nextCursor: "second-page",
+        }),
+      );
+      await loading;
+      expect(ids()).toEqual(["reloaded"]);
+    } finally {
+      unmount();
+      registry.dispose();
+    }
+  });
 });
 
 describe("createMergedIssueListAtoms", () => {

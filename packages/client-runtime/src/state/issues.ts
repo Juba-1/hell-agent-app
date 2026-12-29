@@ -196,7 +196,9 @@ export function createIssueCommentPager<E>(
   >,
 ) {
   const state = Atom.make<{
-    readonly older: (IssueCommentsPage & { readonly seed: string }) | null;
+    readonly older:
+      | (IssueCommentsPage & { readonly seed: string; readonly snapshot: object })
+      | null;
     readonly loadingOlder: boolean;
     readonly refreshing: boolean;
     readonly refreshes: number;
@@ -206,11 +208,17 @@ export function createIssueCommentPager<E>(
     const detail = AsyncResult.getOrElse(detailResult, () => null);
     const current = get(state);
     const seed = detail?.commentsCursor ?? null;
-    const older = current.older?.seed === seed ? current.older : null;
+    // The detail query can refresh on its own. A new detail value is a new snapshot,
+    // even when it hands back the same cursor as the old one.
+    const older =
+      current.older?.seed === seed && detail !== null && current.older.snapshot === detail
+        ? current.older
+        : null;
     const nextCursor = older ? older.nextCursor : seed;
     return {
       comments: detail?.comments ?? [],
       seed,
+      snapshot: detail,
       older,
       nextCursor,
       loadingOlder: current.loadingOlder,
@@ -254,19 +262,21 @@ export function createIssueCommentPager<E>(
       registry: AtomRegistry.AtomRegistry,
       read: (cursor: string) => Promise<AtomCommandResult<IssueCommentsPage, unknown>>,
     ) {
-      const { seed, older, nextCursor, unavailable } = registry.get(page);
-      if (seed === null || nextCursor === null || unavailable) return;
+      const { seed, snapshot, older, nextCursor, unavailable } = registry.get(page);
+      if (seed === null || snapshot === null || nextCursor === null || unavailable) return;
       const current = registry.get(state);
       registry.set(state, { ...current, loadingOlder: true });
       try {
         const result = await read(nextCursor);
         const latest = registry.get(state);
         if (latest.refreshes !== current.refreshes) return;
+        if (AsyncResult.getOrElse(registry.get(detailAtom), () => null) !== snapshot) return;
         if (result._tag === "Failure") return result;
         registry.set(state, {
           ...latest,
           older: {
             seed,
+            snapshot,
             comments: prependIssueComments(older?.comments ?? [], result.value.comments),
             nextCursor: result.value.nextCursor,
           },
