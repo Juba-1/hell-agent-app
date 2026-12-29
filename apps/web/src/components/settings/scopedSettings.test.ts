@@ -1,11 +1,17 @@
 import { EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
+  DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts/settings";
+import {
+  modelOverrideSwitch,
+  turnsOnModelOverride,
+} from "@t3tools/client-runtime/scoped-model-selection";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Cause from "effect/Cause";
@@ -13,6 +19,7 @@ import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { defaultModelSelectionsAreMixed, offersScopedModel } from "../../modelSelection";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import {
@@ -901,6 +908,216 @@ describe("partial object patches at project scope", () => {
         },
       },
     });
+  });
+});
+
+describe("model selections across environments", () => {
+  const local: ServerProvider = {
+    instanceId: ProviderInstanceId.make("codex"),
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: {
+      status: "authenticated",
+      type: "chatgpt",
+      email: "work@example.com",
+      workspaceId: "team",
+      subscriptionAccount: true,
+    },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models: [{ slug: "gpt-6-luna", name: "Luna", isCustom: false, capabilities: {} }],
+    slashCommands: [],
+    skills: [],
+  };
+  const remote = {
+    ...local,
+    instanceId: ProviderInstanceId.make("codex_server"),
+    auth: { ...local.auth, type: "maxplan", email: "Work@example.com" },
+  };
+  const otherWorkspace = { ...local, auth: { ...local.auth, workspaceId: "other" } };
+  const selection = {
+    instanceId: local.instanceId,
+    model: "gpt-6-luna",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  };
+  const onServer = { ...selection, instanceId: remote.instanceId };
+  const accountSettings = (account: ServerProvider) => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: { [account.instanceId]: { driver: account.driver, enabled: true } },
+  });
+  const localSettings = accountSettings(local);
+  const remoteSettings = accountSettings(remote);
+  const configured = [
+    environment("Laptop", { settings: localSettings }),
+    environment("Server", { settings: remoteSettings }),
+  ];
+  const options = (providers: readonly ServerProvider[] | undefined) => ({
+    modelSource: {
+      projectId: null,
+      settings: localSettings,
+      offersModel: offersScopedModel(DEFAULT_CLIENT_SETTINGS),
+      providers: [local],
+      providersFor: (id: EnvironmentId) => (id === laptop.environmentId ? [local] : providers),
+    },
+  });
+
+  const modelTarget = (providers: ServerProvider[], choice: typeof selection | null) => ({
+    projectId: null,
+    providers,
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        providers.map((p) => [p.instanceId, { driver: p.driver }]),
+      ),
+      defaultModelSelection: choice,
+    },
+  });
+  const laptopChoice = modelTarget([local], selection);
+  const mixed = (...targets: ReturnType<typeof modelTarget>[]) =>
+    defaultModelSelectionsAreMixed(DEFAULT_CLIENT_SETTINGS, targets);
+
+  it("saves the matching account even when the same ID belongs to another workspace", () => {
+    const patch = { defaultModelSelection: selection, textGenerationModelSelection: selection };
+    const plan = planScopedSettingsPatch(all, configured, patch, options([otherWorkspace, remote]));
+    expect(plan.serverWrites.map((write) => write.patch)).toEqual([
+      patch,
+      { defaultModelSelection: onServer, textGenerationModelSelection: onServer },
+    ]);
+  });
+
+  it("treats the same slot as shared when each machine signs in to it differently", () => {
+    const apiKey = { ...local, auth: { status: "authenticated" as const, type: "apiKey" } };
+    const targets = [configured[0]!, environment("Server", { settings: localSettings })];
+    const patch = { defaultModelSelection: selection };
+    for (const slot of [otherWorkspace, apiKey]) {
+      const plan = planScopedSettingsPatch(all, targets, patch, options([slot]));
+      expect(plan.serverWrites.map((write) => write.patch)).toEqual([patch, patch]);
+      for (const choice of [selection, null]) {
+        expect(mixed(modelTarget([local], choice), modelTarget([slot], choice))).toBe(false);
+      }
+    }
+  });
+
+  it("keeps an older server's matching ID without using its email to infer a different ID", () => {
+    const { subscriptionAccount: _flag, ...auth } = local.auth;
+    const patch = { defaultModelSelection: selection };
+    expect(
+      planScopedSettingsPatch(
+        all,
+        [configured[0]!, environment("Server", { settings: localSettings })],
+        patch,
+        options([{ ...local, auth }]),
+      ).serverWrites[1]?.patch,
+    ).toEqual(patch);
+    expect(
+      planScopedSettingsPatch(all, configured, patch, options([{ ...remote, auth }])).serverWrites,
+    ).toEqual([]);
+  });
+
+  it("never redirects a subscription to an API that shadows its ID", () => {
+    const patch = { textGenerationModelSelection: selection };
+    const settings = {
+      ...remoteSettings,
+      textGenerators: {
+        [remote.instanceId]: {
+          kind: "openaiCompatible" as const,
+          baseUrl: "https://example.com/v1",
+          enabled: true,
+          apiKey: "",
+        },
+      },
+    };
+    const targets = [configured[0]!, environment("Server", { settings })];
+    const plan = planScopedSettingsPatch(all, targets, patch, options([remote]));
+    expect(plan.unavailableReason).toContain("Server");
+    expect(plan.serverWrites).toEqual([]);
+  });
+
+  it("compares workspaces and model options consistently from either environment", () => {
+    const server = (choice: typeof selection) => modelTarget([otherWorkspace, remote], choice);
+    expect(mixed(laptopChoice, server(onServer))).toBe(false);
+    expect(mixed(server(onServer), laptopChoice)).toBe(false);
+    expect(mixed(laptopChoice, server(selection))).toBe(true);
+    expect(mixed(modelTarget([], selection), laptopChoice, server(selection))).toBe(true);
+    const noWorkspace = { ...local, auth: { ...local.auth, workspaceId: undefined } };
+    expect(mixed(laptopChoice, modelTarget([noWorkspace], selection))).toBe(false);
+    const high = { ...onServer, options: [{ id: "reasoningEffort", value: "high" }] };
+    expect(mixed(laptopChoice, server(high))).toBe(true);
+  });
+
+  it("turns a mixed override on, and clears it only when no other machine has the model", () => {
+    const key = "sourceControlWriterModelSelection";
+    const targets = resolveScopedSettingsTargets(all, [
+      environment("Laptop", { settings: { ...localSettings, [key]: selection } }),
+      environment("Server", { settings: localSettings }),
+    ]);
+    expect(modelOverrideSwitch(targets, key)).toEqual({
+      overridden: true,
+      switchState: { checked: false, mixed: true },
+    });
+    const turnsOn = (providers: ServerProvider[]) =>
+      turnsOnModelOverride(targets, options(providers).modelSource, key, selection);
+    expect(turnsOn([local])).toBe(true);
+    expect(turnsOn([])).toBe(false);
+  });
+
+  it("does not send a queued model choice after the destination account disappears", async () => {
+    const write = createScopedSettingsWriter((id) =>
+      id === laptop.environmentId ? localSettings : remoteSettings,
+    );
+    const providers: ServerProvider[] = [remote];
+    const patch = { defaultModelSelection: selection };
+    const sent: EnvironmentId[] = [];
+    const pending = write(
+      configured,
+      (current) => planScopedSettingsPatch(all, current, patch, options(providers)),
+      async ({ environmentId }) => {
+        sent.push(environmentId);
+        return { _tag: "Success" };
+      },
+      vi.fn(),
+    );
+    // Server loses its account after planning, before either environment sends its write.
+    providers.pop();
+    const result = await pending;
+    expect(sent).toEqual([laptop.environmentId]);
+    expect(result.savedEnvironments).toMatchObject([{ environmentId: laptop.environmentId }]);
+    expect(result.failedEnvironments).toMatchObject([
+      {
+        environmentId: server.environmentId,
+        message: expect.stringContaining("unavailable on Server"),
+      },
+    ]);
+  });
+
+  it("does not save when no slot matches and the account is unknown or ambiguous", () => {
+    const cases: (ServerProvider[] | undefined)[] = [
+      undefined,
+      [remote, { ...remote, instanceId: ProviderInstanceId.make("other") }],
+      [{ ...remote, auth: { ...remote.auth, endpoint: "https://example.test" } }],
+      [{ ...remote, auth: { ...remote.auth, workspaceId: undefined } }],
+    ];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...localSettings.providerInstances,
+        ...remoteSettings.providerInstances,
+        [ProviderInstanceId.make("other")]: { driver: local.driver },
+      },
+    };
+    const targets = [configured[0]!, environment("Server", { settings })];
+    for (const providers of cases) {
+      const plan = planScopedSettingsPatch(
+        all,
+        targets,
+        { defaultModelSelection: selection },
+        options(providers),
+      );
+      expect(plan.serverWrites).toEqual([]);
+      expect(plan.unavailableReason).toContain("Server");
+    }
   });
 });
 
