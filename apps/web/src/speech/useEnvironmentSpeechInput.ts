@@ -10,6 +10,7 @@ import {
   speechModelDownloadErrorDetail,
   VoiceTranscriptionError,
   voiceInputBlocksSubmission,
+  type VoiceInputState,
 } from "@t3tools/client-runtime/voice-input";
 import type {
   EnvironmentPresentation as BaseEnvironmentPresentation,
@@ -96,6 +97,8 @@ function probeSpeechStatus(prepared: PreparedConnection, refresh = false) {
 
 // A mic press that granted the local destination is dropped if recording cannot start this soon.
 const GRANT_RESUME_WINDOW_MS = 5_000;
+
+const STARTING_VOICE_STATE: VoiceInputState = { ...IDLE_VOICE_STATE, phase: "preparing" };
 
 type DraftInput = {
   readonly text: string;
@@ -252,6 +255,8 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     readonly value: EnvironmentSpeechStatus | null;
   } | null>(null);
   const [setup, setSetup] = useState(INITIAL_SETUP);
+  // The draft whose press is still finding out whether to record or download a model first.
+  const [startingOwner, setStartingOwner] = useState<string | null>(null);
   const [previousDestination, setPreviousDestination] = useState({ prepared, grantId });
   const [previousOwner, setPreviousOwner] = useState({
     key: input.ownerKey,
@@ -260,10 +265,13 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   if (previousDestination.prepared !== prepared || previousDestination.grantId !== grantId) {
     setPreviousDestination({ prepared, grantId });
     setSetup(INITIAL_SETUP);
+    // A first press's own grant only adds a connection; losing one abandons the press.
+    if (previousDestination.prepared) setStartingOwner(null);
   }
   if (previousOwner.key !== input.ownerKey || previousOwner.disabled !== input.disabled) {
     setPreviousOwner({ key: input.ownerKey, disabled: input.disabled });
     setSetup(INITIAL_SETUP);
+    setStartingOwner(null);
   }
 
   const { session, destinationSession } = useRetainedVoiceInputSession({
@@ -297,15 +305,27 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   const busyElsewhere = !owns && voiceInputBlocksSubmission(snapshot.state);
 
   const startRequestRef = useRef(0);
-  const grantedPressRef = useRef<{ readonly owner: string; readonly settle: () => void } | null>(
-    null,
-  );
+  const grantedPressRef = useRef<{
+    readonly owner: string;
+    readonly settle: () => void;
+    grantId?: string | null;
+    prepared?: PreparedConnection | null;
+  } | null>(null);
+  const checkingRequestRef = useRef<number | null>(null);
   // Ends a granted press that will not start, so whoever awaits `start()` stops waiting.
   const dropGrantedPress = (owner?: string) => {
     const press = grantedPressRef.current;
     if (!press || (owner !== undefined && press.owner !== owner)) return;
     grantedPressRef.current = null;
+    setStartingOwner(null);
     press.settle();
+  };
+  // Ends a press that is still starting. Bumping `startRequestRef` instead would also end a model
+  // setup that press already led to.
+  const dropStartingPress = () => {
+    checkingRequestRef.current = null;
+    dropGrantedPress();
+    setStartingOwner(null);
   };
   const latestSetupRef = useRef(setup);
   const latest = {
@@ -319,8 +339,13 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props before an async completion can read them through the session
   useLayoutEffect(() => {
     // Let a download or an already open setup dialog finish loading in the background.
-    if (rawAudio && !latestRef.current.rawAudio && !setup.downloading && !setup.open)
+    if (rawAudio && !latestRef.current.rawAudio && !setup.downloading && !setup.open) {
       startRequestRef.current += 1;
+      setSetup(INITIAL_SETUP);
+      setStartingOwner(null);
+    }
+    // Another editor has the microphone, so a press still waiting here will not start.
+    if (busyElsewhere && startingOwner !== null) dropStartingPress();
     latestRef.current = latest;
     latestSetupRef.current = setup;
   });
@@ -587,7 +612,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         ...current,
         // Without a model to download there is a choice to make, which needs the dialog.
         open: current.open || !choice,
-        inline: current.inline && choice !== null,
+        inline: current.inline && Boolean(choice),
         model: choice ? { ...choice.model, recommended: choice.recommended } : null,
         language: choice?.language ?? null,
         catalogFailed: catalog === null,
@@ -625,6 +650,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         // release still lands after preparation.
         const environmentId = destination.localDefaultEnvironmentId;
         dropGrantedPress();
+        setStartingOwner(latestRef.current.input.ownerKey);
         await new Promise<void>((settle) => {
           const press = { owner: latestRef.current.input.ownerKey, settle };
           grantedPressRef.current = press;
@@ -681,25 +707,37 @@ export function useEnvironmentSpeechInput(input: HookInput) {
       }
     };
 
-    if (currentStatus?.supported && currentStatus.state === "missing-model") {
+    const statusKnown = status?.prepared === prepared;
+    if (!statusKnown || (currentStatus?.supported && currentStatus.state === "missing-model")) {
       // Setup must remain usable without opening the microphone.
+      setStartingOwner(owner);
+      checkingRequestRef.current = request;
+      const pressedAt = performance.now();
       const target = destinationSession.getSnapshot().target;
       const probeCurrent = () =>
-        stillCurrent() && destinationSession.getSnapshot().target === target;
-      const latestStatus = await probeSpeechStatus(prepared, true).catch((error: unknown) => {
-        if (probeCurrent()) {
-          toastManager.add({
-            type: "error",
-            title: m(msg("Could not start voice input")),
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
-        return null;
-      });
+        stillCurrent() &&
+        checkingRequestRef.current === request &&
+        destinationSession.getSnapshot().target === target;
+      const latestStatus = await probeSpeechStatus(prepared, statusKnown).catch(
+        (error: unknown) => {
+          if (probeCurrent()) {
+            toastManager.add({
+              type: "error",
+              title: m(msg("Could not start voice input")),
+              description: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return null;
+        },
+      );
+      // A newer press shows its own progress.
+      if (request === startRequestRef.current) setStartingOwner(null);
       if (!probeCurrent() || !latestStatus) return;
       await handleStatus(latestStatus);
       if (!latestStatus.supported || latestStatus.state === "missing-model" || !probeCurrent())
         return;
+      // A slow first check may still lead to setup, but never to a late recording.
+      if (!statusKnown && performance.now() - pressedAt > GRANT_RESUME_WINDOW_MS) return;
     }
 
     await destinationSession.start(
@@ -712,13 +750,23 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   useEffect(() => {
     const press = grantedPressRef.current;
     if (!press) return;
-    const canResume = press.owner === input.ownerKey && !input.disabled && !rawAudio;
+    // The press waits for the grant it added, then for that grant's connection. Losing either
+    // ends it.
+    press.grantId ??= grantId;
+    press.prepared ??= prepared;
+    const canResume =
+      press.owner === input.ownerKey &&
+      press.grantId === grantId &&
+      press.prepared === prepared &&
+      !input.disabled &&
+      !rawAudio;
     // The status probe decides between recording and the model download, so the press waits for it.
     if (
       canResume &&
       (!grantId || !destinationSession || !prepared || status?.prepared !== prepared)
     )
       return;
+    setStartingOwner(null);
     grantedPressRef.current = null;
     if (canResume) void start().finally(press.settle);
     else press.settle();
@@ -740,11 +788,18 @@ export function useEnvironmentSpeechInput(input: HookInput) {
       : onDevice ||
         (prepared !== null &&
           (cloudProvider !== undefined ||
-            (status?.prepared === prepared && status.value?.supported !== false)));
+            // This machine offers its mic before a grant, so the first probe must not withdraw it.
+            (status?.prepared === prepared
+              ? status.value?.supported !== false
+              : destination.clientHost === true)));
   const { inline: inlineSetup, ...setupState } = setup;
+  const starting =
+    state.phase === "idle" &&
+    !busyElsewhere &&
+    (startingOwner === input.ownerKey || (inlineSetup && !setup.downloading));
   return {
     available:
-      (rawAudio || destinationReady) &&
+      (rawAudio || destinationReady || starting) &&
       !busyElsewhere &&
       typeof navigator !== "undefined" &&
       Boolean(navigator.mediaDevices?.getUserMedia) &&
@@ -782,7 +837,10 @@ export function useEnvironmentSpeechInput(input: HookInput) {
           },
         }
       : {}),
-    state,
+    // Display only: blocksSubmission and freezesEditor still follow the session, so Send works.
+    state: starting ? STARTING_VOICE_STATE : state,
+    /** A press is still choosing between a recording and a model download. */
+    starting,
     preview: state.phase === "recording" || state.phase === "transcribing" ? preview : null,
     level,
     recordingStartedAt: owns ? snapshot.recordingStartedAt : null,
@@ -820,8 +878,9 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         cancel: () => bound()?.cancel(),
       };
     }),
+    dropStartingPress: useStableCallback(dropStartingPress),
     cancel: useStableCallback(() => {
-      dropGrantedPress();
+      dropStartingPress();
       if (!rawAudio) {
         startRequestRef.current += 1;
         setSetup(INITIAL_SETUP);

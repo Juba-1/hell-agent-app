@@ -865,7 +865,6 @@ function startAnnotation(
     if (finished || state.sessionId !== voice?.sessionId) return;
     const phaseChanged = voicePhase !== state.phase;
     const submissionChanged = voiceBusy !== state.blocksSubmission;
-    const wasActive = voicePhase !== "idle" && voicePhase !== "error";
     voicePhase = state.phase;
     voiceSettings = state.errorAction === "settings";
     voiceBusy = state.blocksSubmission;
@@ -879,7 +878,7 @@ function startAnnotation(
     }
     const recording = state.phase === "recording";
     const active = state.phase !== "idle" && state.phase !== "error";
-    if (active && !wasActive) {
+    if (submissionChanged && voiceBusy) {
       voiceDraftHadText = comment.value.trim().length > 0;
       // Enter and Cmd/Ctrl+Enter submit only from the comment, whichever control started dictation.
       comment.focus({ preventScroll: true });
@@ -1048,7 +1047,7 @@ function startAnnotation(
       sendVoice("cancel");
     }
     editor.style.display = hasTargets ? "flex" : "none";
-    submit.disabled = !hasTargets || voicePhase === "preparing" || pendingCapture;
+    submit.disabled = !hasTargets || (voiceBusy && voicePhase === "preparing") || pendingCapture;
     submit.style.opacity = hasTargets ? "1" : "0.45";
     adjust.disabled = !hasTargets;
     stylePanel.style.display = editorExpanded && selected.size > 0 ? "grid" : "none";
@@ -1877,7 +1876,7 @@ function startAnnotation(
     if (event.key === "Escape" && composingIn && composingIn === shadowRoot.activeElement) return;
     // Only the keyboard drives dictation; a page cannot synthesize the chord or Escape.
     if (voice && event.isTrusted && !event.isComposing && event.keyCode !== 229) {
-      if (event.key === "Escape" && voiceBusy) {
+      if (event.key === "Escape" && (voiceBusy || voicePhase === "preparing")) {
         event.preventDefault();
         event.stopImmediatePropagation();
         voiceKeyCode = null;
@@ -1912,7 +1911,7 @@ function startAnnotation(
 
   const submitAnnotation = (submission: PreviewAnnotationSubmission): void => {
     if (submission === "send" && !sendEnabled) return;
-    if (voicePhase === "preparing") return;
+    if (voiceBusy && voicePhase === "preparing") return;
     // Submitting while dictating finishes the recording and submits once the text lands.
     if (voiceBusy) {
       if (pendingVoiceSubmission === null) {
