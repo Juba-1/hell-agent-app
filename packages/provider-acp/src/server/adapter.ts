@@ -560,6 +560,8 @@ export interface AcpAdapterFlavor {
   readonly extractElicitationForm?: (
     request: EffectAcpSchema.CreateElicitationRequest,
   ) => ElicitationQuestionForm | undefined;
+  /** The agent's form message says who is asking, so a field's description must not replace it. */
+  readonly keepElicitationMessage?: boolean;
   readonly withRuntimeStartup?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly makeRuntime: (
     input: AcpAdapterRuntimeInput,
@@ -9978,6 +9980,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 nativeForm === undefined
                   ? parseElicitationForm(params.requestedSchema, params.message, {
                       allowOther: unknownRecord(params._meta)?.["cognition.ai/allowOther"] === true,
+                      keepMessage: flavor.keepElicitationMessage === true,
                     })
                   : undefined;
               const form: ElicitationQuestionForm | undefined =
