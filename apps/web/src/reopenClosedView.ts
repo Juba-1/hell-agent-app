@@ -11,6 +11,7 @@ import {
   type ThreadRightPanelState,
   useRightPanelStore,
 } from "./rightPanelStore";
+import { threadWidgets } from "./widgets/widgetPinsStore";
 
 export interface ReopenOwnerState {
   environmentKnown: boolean;
@@ -173,6 +174,10 @@ function reopenPanelTab(
       break;
     case "linked-thread":
       panels.openLinkedThread(ref, surface);
+      break;
+    case "widget":
+      if (threadWidgets.isUnpinned(ref, surface.pinId)) return false;
+      panels.openWidget(ref, { pinId: surface.pinId, title: surface.title, cover: false });
       break;
     case "workflow-run":
       return false;

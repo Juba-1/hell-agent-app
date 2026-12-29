@@ -1,0 +1,16 @@
+import { widgetKey } from "@t3tools/client-runtime/thread-widgets/pins";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+
+import { useWidgetViewStore } from "./widgetLiveStore";
+import { isWidgetMuted, threadWidgets } from "./widgetPinsStore";
+
+/** Whether a widget on `threadRef` already tells the user what this thread did. */
+export const isThreadShownByWidget = (threadRef: ScopedThreadRef, threadId: ThreadId) => {
+  const { slots } = useWidgetViewStore.getState();
+  return threadWidgets.showsThread(threadRef, threadId, {
+    isOpen: (pin) => slots[widgetKey(threadRef, pin.id)] !== undefined,
+    isMuted: isWidgetMuted,
+    now: Date.now(),
+  });
+};

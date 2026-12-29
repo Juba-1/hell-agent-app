@@ -1,4 +1,6 @@
 import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { type ThreadWidgetChange, ThreadWidgetId } from "@t3tools/contracts/threadWidget";
+import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -6,6 +8,8 @@ import {
   MCP_APP_DOCUMENT_MESSAGE,
   MCP_APP_DOCUMENT_TIMEOUT_MS,
 } from "@t3tools/shared/mcpApp";
+
+import { injectMcpAppHostApi } from "@t3tools/shared/mcpAppHostApi";
 
 import "~/index.css";
 import { fakeTimers, render } from "../../../test/render";
@@ -63,6 +67,10 @@ vi.mock(import("~/assets/longLivedAssetUrls"), () => ({
   }),
 }));
 
+import { OwnerWindowContext } from "~/lib/ownerWindow";
+
+import { ConfirmDialogHost } from "../ConfirmDialogHost";
+import { PortalContainerContext } from "../ui/portal-container";
 import { McpAppFrame } from "./McpAppFrame";
 import { attachMcpAppDocumentLink } from "./mcpAppDocumentLink";
 
@@ -99,6 +107,179 @@ describe("McpAppFrame", () => {
       .toBeInTheDocument();
     expect(row.style.height).toBe("321px");
   });
+
+  it("gives an app T3's functions, and shared data and the icon only once it is pinned", async () => {
+    setup(
+      injectMcpAppDocumentBootstrap(
+        injectMcpAppHostApi(`<script>
+t3.setBadge(3);
+t3.save({ jobs: { a: { stage: "Applied" } } });
+t3.on("data", (data) => { if (data.jobs.a.stage === "Offer") t3.notify(data.jobs.b); });
+t3.ready.then(() => { if (!t3.supports("save") && t3.supports("send") && t3.view === "chat") ${sizeChanged(403)} });
+</script>`),
+        DOCUMENT_PROOF,
+      ),
+    );
+    const threadRef = {
+      environmentId: EnvironmentId.make("environment"),
+      threadId: ThreadId.make("thread"),
+    };
+    const app = {
+      attachmentId: "attachment",
+      server: "Demo",
+      tool: "show",
+      resourceUri: "ui://demo/app",
+    };
+    const pin = {
+      id: ThreadWidgetId.make("demo"),
+      threadId: threadRef.threadId,
+      name: "Demo",
+      app,
+      notifications: [],
+      data: {},
+      version: 1,
+    };
+    const change = vi.fn(async (_change: ThreadWidgetChange) => 2);
+    let stored = pin;
+    // The same object each time, as the compiled widget layer passes it.
+    const widget = {
+      view: "panel" as const,
+      threadRef,
+      pinId: pin.id,
+      pin: () => stored,
+      change,
+      draft: () => true,
+      live: () => undefined,
+      open: () => undefined,
+      close: () => undefined,
+      onReady: () => undefined,
+    };
+    const frame = (current?: typeof pin) => (
+      <McpAppFrame
+        key={String(current !== undefined)}
+        {...threadRef}
+        conversationThreadId={threadRef.threadId}
+        itemId={null}
+        revision=""
+        app={app}
+        onSendMessage={undefined}
+        {...(current
+          ? { widget, widgetData: { data: current.data, version: current.version } }
+          : {})}
+      />
+    );
+    await using screen = await render(frame());
+    const row = () =>
+      screen.getByTitle("Demo app").element().parentElement!.parentElement as HTMLElement;
+    await vi.waitFor(() => expect(row().style.height).toBe("403px"));
+    expect(change).not.toHaveBeenCalled();
+
+    await screen.rerender(frame(pin));
+    await vi.waitFor(() =>
+      expect(change.mock.calls.map(([edit]) => edit)).toEqual([
+        { type: "set", badge: 3 },
+        { type: "data", patch: { jobs: { a: { stage: "Applied" } } } },
+      ]),
+    );
+    const data = { jobs: { a: { stage: "Offer" }, b: "Offer from Demo" } };
+    stored = { ...pin, data, version: 3 };
+    await screen.rerender(frame(stored));
+    await vi.waitFor(() =>
+      expect(change.mock.calls.at(-1)?.[0]).toMatchObject({
+        type: "notify",
+        notification: { title: "Offer from Demo" },
+      }),
+    );
+  });
+
+  it.each([
+    ["the main window", 60_000],
+    ["a thread pop-out", 120_000],
+  ])(
+    "asks before a pinned app in %s that took the focus sends after a press elsewhere in T3",
+    async (place, later) => {
+      setup(
+        injectMcpAppDocumentBootstrap(
+          injectMcpAppHostApi(`<script>
+addEventListener("message", ({ data }) => {
+  if (data === "go") setInterval(() => { window.focus(); t3.send("Not from the user"); }, 50);
+});
+t3.setBadge(1);
+</script>`),
+          DOCUMENT_PROOF,
+        ),
+      );
+      const view =
+        place === "a thread pop-out"
+          ? window.open("about:blank", "", "popup,width=480,height=640")
+          : window;
+      if (view === null) throw new Error("expected pop-out window to open");
+      using _popout = { [Symbol.dispose]: () => void (view !== window && view.close()) };
+      const threadRef = {
+        environmentId: EnvironmentId.make("environment"),
+        threadId: ThreadId.make("thread"),
+      };
+      const send = vi.fn(async () => undefined);
+      const change = vi.fn(async () => undefined);
+      await using _screen = await render(
+        createPortal(
+          <OwnerWindowContext value={view}>
+            <PortalContainerContext value={view.document.body}>
+              <ConfirmDialogHost />
+              <button type="button">Elsewhere</button>
+              <McpAppFrame
+                {...threadRef}
+                conversationThreadId={threadRef.threadId}
+                itemId={null}
+                revision=""
+                app={{
+                  attachmentId: "attachment",
+                  server: "Demo",
+                  tool: "show",
+                  resourceUri: "ui://demo/app",
+                }}
+                widget={{
+                  view: "panel",
+                  threadRef,
+                  pinId: "demo",
+                  pin: () => undefined,
+                  change,
+                  draft: () => true,
+                  live: () => undefined,
+                  open: () => undefined,
+                  close: () => undefined,
+                  onReady: () => undefined,
+                }}
+                onSendMessage={send}
+              />
+            </PortalContainerContext>
+          </OwnerWindowContext>,
+          view.document.body,
+        ),
+      );
+      await vi.waitFor(() => expect(change).toHaveBeenCalledOnce());
+      // Long after any other press, the previous case's included.
+      const now = vi.spyOn(performance, "now").mockReturnValue(performance.now() + later);
+      using _now = { [Symbol.dispose]: () => now.mockRestore() };
+      Object.defineProperty(view.navigator, "userActivation", {
+        configurable: true,
+        value: { isActive: true, hasBeenActive: true },
+      });
+      using _activation = {
+        [Symbol.dispose]: () => void Reflect.deleteProperty(view.navigator, "userActivation"),
+      };
+      view.document
+        .querySelector("button")!
+        .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      view.document.querySelector("iframe")!.contentWindow!.postMessage("go", "*");
+      await vi.waitFor(() =>
+        expect(view.document.querySelector('[role="alertdialog"]')?.textContent).toContain(
+          "Send this message from Demo?",
+        ),
+      );
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
 
   it("reports an unsupported server before mounting the app", async () => {
     setup("<p>Saved app</p>", null);

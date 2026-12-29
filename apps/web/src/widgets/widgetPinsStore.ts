@@ -1,0 +1,67 @@
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import {
+  toWidgetPins,
+  type WidgetPin as KeptWidgetPin,
+} from "@t3tools/client-runtime/thread-widgets/pins";
+import { createThreadWidgets } from "@t3tools/client-runtime/thread-widgets/threads";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { create } from "zustand";
+import { createJSONStorage, persist } from "zustand/middleware";
+
+import { resolveStorage } from "../lib/storage";
+import { randomUUID } from "../lib/utils";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { waitForThreadShell } from "../state/entities";
+import { mcpAppEnvironment } from "../state/mcpApps";
+import { useEnvironmentQueryData } from "../state/query";
+import { readEnvironmentScope } from "../state/session";
+import { environmentThreadShells, threadEnvironment, threadFamilies } from "../state/threads";
+
+/** How this person likes a widget on this device. Everything else about it is on the server. */
+interface WidgetPreference {
+  readonly muted?: boolean;
+  /** Runs only while it is on screen. */
+  readonly sleeps?: boolean;
+  /** Whether it opens beside the chat or covering it. */
+  readonly layout?: "side" | "cover";
+}
+
+export type WidgetPin = KeptWidgetPin & WidgetPreference;
+
+const usePreferences = create<{ readonly byId: Readonly<Record<string, WidgetPreference>> }>()(
+  persist(() => ({ byId: {} }), {
+    name: "t3code:widget-preferences:v1",
+    storage: createJSONStorage(() =>
+      resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
+    ),
+  }),
+);
+
+export const setWidgetPreference = (id: string, preference: WidgetPreference) =>
+  usePreferences.setState(({ byId }) => ({
+    byId: { ...byId, [id]: { ...byId[id], ...preference } },
+  }));
+
+export const threadWidgets = createThreadWidgets({
+  registry: appAtomRegistry,
+  mcpApps: mcpAppEnvironment,
+  threads: threadEnvironment,
+  families: threadFamilies,
+  threadShellAtom: environmentThreadShells.threadShellAtom,
+  waitForThreadShell,
+  canOperate: (environmentId) => readEnvironmentScope(environmentId, AuthOrchestrationOperateScope),
+  newId: randomUUID,
+});
+
+export function useThreadWidgetPins(ref: ScopedThreadRef | null): ReadonlyArray<WidgetPin> {
+  const data = useEnvironmentQueryData(ref === null ? null : threadWidgets.widgetsAtom(ref));
+  const byId = usePreferences((state) => state.byId);
+  return toWidgetPins(data?.widgets ?? []).map((pin) => ({ ...pin, ...byId[pin.id] }));
+}
+
+export function readWidgetPin(ref: ScopedThreadRef, id: string): WidgetPin | undefined {
+  const pin = threadWidgets.readPin(ref, id);
+  return pin && { ...pin, ...usePreferences.getState().byId[id] };
+}
+
+export const isWidgetMuted = (id: string) => usePreferences.getState().byId[id]?.muted === true;
