@@ -4,6 +4,7 @@ import {
   type ThreadGroupRow,
 } from "@t3tools/client-runtime/state/thread-groups";
 import { useAtomValue } from "@effect/atom-react";
+import { visibleLinkedIssues } from "@t3tools/client-runtime/state/issues";
 import * as Dialog from "../../components/ui/Dialog";
 import type { ThreadRowProviderInstance } from "./thread-provider-instance";
 import {
@@ -23,6 +24,7 @@ import { ThreadJumpHintBadge } from "../keyboard/ThreadJumpHintBadge";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadArrangementOpenAtom } from "../../state/thread-order";
+import { useSidebarLinkedIssueSummary } from "../../state/issues";
 import { staleThreadRowEnvironmentIdsAtom, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -1590,6 +1592,15 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const inFolder = variant === "folder";
   const dormant = useSwipeRowDormant(props.activationKey);
 
+  const issueSummary = useSidebarLinkedIssueSummary(
+    thread.environmentId,
+    props.preview ? undefined : thread.issues,
+  );
+  const visibleIssues = useMemo(
+    () => visibleLinkedIssues(thread.issues ?? [], issueSummary.openIndices),
+    [issueSummary.openIndices, thread.issues],
+  );
+
   const { providerStack, providerIconUrl } = useMemo(() => {
     const provider = props.providers?.find(
       (candidate) =>
@@ -1667,8 +1678,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const { snoozeWakeLabelText } = props;
   const liveHostPressure = useThreadHostPressureNote(thread.environmentId, thread.id);
   const hostPressure = props.preview ? null : liveHostPressure;
-  const firstIssue = thread.issues?.[0];
-  const issueCount = thread.issues?.length ?? 0;
+  const firstIssue = visibleIssues[0];
+  const issueCount = visibleIssues.length;
   const issueBadgeLabel =
     issueCount === 1 && firstIssue
       ? gt`Open issue ${{ key: firstIssue.displayKey }}`
@@ -1740,8 +1751,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     thread.archivedAt === null;
   const navigation = useNavigation();
   const handleOpenIssues = useCallback(() => {
-    const issues = thread.issues;
-    if (!issues || !firstIssue || !issueBadgeLabel) return;
+    const issues = visibleIssues;
+    if (!issues.length || !firstIssue || !issueBadgeLabel) return;
     const openIssue = (issue: ThreadIssueLink) =>
       navigation.dispatch(
         StackActions.push("Issue", {
@@ -1762,7 +1773,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         onPress: () => openIssue(issue),
       })),
     );
-  }, [firstIssue, issueBadgeLabel, navigation, thread.environmentId, thread.issues]);
+  }, [firstIssue, issueBadgeLabel, navigation, thread.environmentId, visibleIssues]);
   const handleRegenerateTitle = useCallback(
     () => onRegenerateThreadTitle(thread),
     [onRegenerateThreadTitle, thread],
@@ -2398,7 +2409,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     projectIconFallbacks,
     branch: thread.branch,
     isWorktree: !props.project?.isScratch && Boolean(thread.worktreePath?.trim()),
-    issues: thread.issues,
+    issues: visibleIssues,
     issueAction:
       !props.preview && !selectionMode && issueBadgeLabel
         ? { label: issueBadgeLabel, onPress: handleOpenIssues }
