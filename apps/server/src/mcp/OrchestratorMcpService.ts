@@ -843,10 +843,12 @@ function delegatedTaskWork(
     "runs" | "messages" | "contextTransfers" | "subagents" | "providerThreads"
   >,
   task: OrchestrationV2Subagent,
+  limitedRunIds: ReadonlySet<RunId>,
 ) {
   const childRun = delegatedTaskRun(child, task);
   const progress = delegatedTaskProgress(child, {
     unsettled: task.result === null && task.cancelledRunId === undefined,
+    limitedRunIds,
   });
   const followupRuns =
     childRun?.delegatedTaskId === task.id ? delegatedTaskRuns(child, task.id) : undefined;
@@ -856,6 +858,7 @@ function delegatedTaskWork(
       : delegatedTaskResultRun(
           followupRuns,
           task.cancelledRunId === undefined ? child.messages : [],
+          limitedRunIds,
         );
   return { childRun, progress, followupRuns, taskResultRun };
 }
@@ -875,11 +878,12 @@ function followupWakesParent(
 function hasPendingChildRuns(
   childProjection: Pick<OrchestrationV2ThreadProjection, "runs">,
   delegatedRun: OrchestrationV2Run | undefined,
+  limitedRunIds: ReadonlySet<RunId>,
 ): boolean {
   return childProjection.runs.some(
     (run) =>
       !ThreadManagementService.isTerminalRunStatus(run.status) &&
-      !(run.status === "queued" && run.queueHeld === true) &&
+      !(run.status === "queued" && (run.queueHeld === true || limitedRunIds.has(run.id))) &&
       (delegatedRun === undefined || run.ordinal > delegatedRun.ordinal),
   );
 }
@@ -2563,9 +2567,13 @@ const make = Effect.gen(function* () {
         },
       )
       .pipe(Effect.mapError(threadManagementFailure));
+    const limitedRunIds = yield* threadManagement
+      .usageLimitedRunIds(task.childThreadId, childControls.runs)
+      .pipe(Effect.mapError(threadManagementFailure));
     const { childRun, progress, followupRuns, taskResultRun } = delegatedTaskWork(
       childControls,
       task,
+      limitedRunIds,
     );
     const taskWorkState =
       followupRuns === undefined
@@ -2693,7 +2701,7 @@ const make = Effect.gen(function* () {
       childNodeId: task.id,
       status,
       workState,
-      hasPendingChildRuns: hasPendingChildRuns(childControls, childRun),
+      hasPendingChildRuns: hasPendingChildRuns(childControls, childRun, limitedRunIds),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
       executedModel: runExecutedModel(childControls, executionRun),
@@ -4936,7 +4944,10 @@ const make = Effect.gen(function* () {
             },
           )
           .pipe(Effect.mapError(threadManagementFailure));
-        const { taskResultRun } = delegatedTaskWork(child, ownedTask);
+        const limitedRunIds = yield* threadManagement
+          .usageLimitedRunIds(input.threadId, child.runs)
+          .pipe(Effect.mapError(threadManagementFailure));
+        const { taskResultRun } = delegatedTaskWork(child, ownedTask, limitedRunIds);
         wakesCaller =
           taskResultRun === undefined ||
           !(yield* threadManagement

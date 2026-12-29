@@ -631,6 +631,14 @@ export interface OrchestratorV2Shape {
     taskId?: NodeId,
     onPendingContinuation?: (run: OrchestrationV2Run) => void,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  /**
+   * Unheld queued runs among `runs` that a usage limit keeps from starting and nobody waits on.
+   * Leaves out messages the user sent and answers, which are the thread's next work.
+   */
+  readonly usageLimitedRunIds: (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) => Effect.Effect<ReadonlySet<RunId>, OrchestratorProjectionError>;
   readonly interruptRunFollowingRestart: (
     command: Extract<OrchestrationV2Command, { readonly type: "run.interrupt" }>,
   ) => Effect.Effect<
@@ -18890,6 +18898,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ),
   );
 
+  const readUsageLimitedRunIds = Effect.fn("Orchestrator.readUsageLimitedRunIds")(function* (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const waiting = runs.filter((run) => run.status === "queued" && run.queueHeld !== true);
+    if (waiting.length === 0) return new Set<RunId>();
+    const failedRunIds = [...Map.groupBy(runs, (run) => run.providerInstanceId).values()].flatMap(
+      (instanceRuns) => {
+        const latest = latestExecutedRun(instanceRuns);
+        return latest?.status === "failed" ? [latest.id] : [];
+      },
+    );
+    if (failedRunIds.length === 0) return new Set<RunId>();
+    const records = yield* projectionStore
+      .getThreadRecords(threadId, ["messages", "turnItems", "providerSessions"], {
+        messageRoles: ["user"],
+        messageRunIds: waiting.map((run) => run.id),
+        turnItemTypes: ["error"],
+        turnItemRunIds: failedRunIds,
+      })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const awaitedRunIds = new Set(
+      records.messages.flatMap((message) =>
+        message.id.startsWith("async-answer:") ||
+        (message.createdBy === "user" &&
+          message.notification === undefined &&
+          message.delegatedCompletion === undefined &&
+          message.scheduledTaskId === undefined)
+          ? [message.runId]
+          : [],
+      ),
+    );
+    const now = yield* DateTime.now;
+    return new Set(
+      waiting.flatMap((run) =>
+        !awaitedRunIds.has(run.id) &&
+        usageLimitHoldsQueue(
+          { ...records, runs },
+          queuedRunModelSelection(records, run).instanceId,
+          now,
+        )
+          ? [run.id]
+          : [],
+      ),
+    );
+  });
+
   const readAllDelegatedChildControls = (childThreadId: ThreadId) =>
     projectionStore.getThreadRecords(
       childThreadId,
@@ -18907,38 +18962,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     function* (
       childThreadId: ThreadId,
       taskIds: ReadonlyArray<NodeId>,
-      options?: Parameters<typeof delegatedTaskProgress>[1],
+      options?: { readonly unsettled?: boolean },
     ) {
       // Progress tells a held wake from a held message the user wrote by the run's message.
-      const withHeldMessages = Effect.fn("Orchestrator.readHeldRunMessages")(function* <
-        A extends Omit<DelegatedChildControls, "runsFloor">,
-      >(read: A) {
+      const withProgress = Effect.fn("Orchestrator.readDelegatedChildProgress")(function* (
+        read: DelegatedChildControls,
+      ) {
+        const limitedRunIds = yield* readUsageLimitedRunIds(childThreadId, read.runs);
         const heldRunIds = read.runs.flatMap((run) =>
           run.status === "queued" && run.queueHeld === true ? [run.id] : [],
         );
-        if (heldRunIds.length === 0) return read;
-        const { messages } = yield* projectionStore.getThreadRecords(childThreadId, ["messages"], {
-          messageRoles: ["user"],
-          messageRunIds: heldRunIds,
-        });
-        return { ...read, messages: [...read.messages, ...messages] };
+        const { messages } =
+          heldRunIds.length === 0
+            ? { messages: [] }
+            : yield* projectionStore.getThreadRecords(childThreadId, ["messages"], {
+                messageRoles: ["user"],
+                messageRunIds: heldRunIds,
+              });
+        const controls = { ...read, messages: [...read.messages, ...messages] };
+        return {
+          controls,
+          limitedRunIds,
+          progress: delegatedTaskProgress(controls, { ...options, limitedRunIds }),
+        };
       });
-      const controls: DelegatedChildControls = yield* withHeldMessages(
+      const recent = yield* withProgress(
         yield* projectionStore.getDelegatedChildControls(childThreadId, {
           taskIds,
           windowSize: DELEGATED_CHILD_RUN_WINDOW,
         }),
       );
-      const progress = delegatedTaskProgress(controls, options);
+      const { controls, progress } = recent;
       // The latest result may have ended before the runs read above; then read them all.
       if (
         controls.runsFloor !== undefined &&
         (progress.resultRun === undefined || !ranSince(progress.resultRun, controls.runsFloor))
       ) {
-        const all = yield* withHeldMessages(yield* readAllDelegatedChildControls(childThreadId));
-        return { controls: all, progress: delegatedTaskProgress(all, options) };
+        return yield* withProgress(yield* readAllDelegatedChildControls(childThreadId));
       }
-      return { controls, progress };
+      return recent;
     },
   );
 
@@ -18952,6 +19014,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       options: {
         readonly settledContinuationOf?: RunId;
         readonly syncRunId?: RunId;
+        readonly limitedRunIds: ReadonlySet<RunId>;
         readonly task: OrchestrationV2Subagent;
         readonly resultRun?: OrchestrationV2Run;
       },
@@ -18974,6 +19037,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : delegatedTaskResultRun(
               taskRuns,
               options.task.cancelledRunId === undefined ? childControls.messages : [],
+              options.limitedRunIds,
             );
       if (childRun === undefined) return;
       let outcome = runOutcome(childRun);
@@ -19358,7 +19422,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.childThreadId === childThreadId &&
         !(task.result !== null && resultSent),
     );
-    const { controls: childControls, progress } = yield* readDelegatedChildControls(
+    const {
+      controls: childControls,
+      limitedRunIds,
+      progress,
+    } = yield* readDelegatedChildControls(
       childThreadId,
       openTasks.map((task) => task.id),
       {
@@ -19378,6 +19446,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       yield* finalizeAppOwnedSubagentTask(childControls, {
         ...options,
+        limitedRunIds,
         task,
         ...(progress.resultRun === undefined ? {} : { resultRun: progress.resultRun }),
       });
@@ -21948,9 +22017,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerThreadsWithPendingBackgroundTasksOnly: true,
         },
       );
+      const limitedRunIds = yield* readUsageLimitedRunIds(childThreadId, child.runs);
       if (taskId !== undefined) {
         const runs = delegatedTaskRuns(child, taskId);
-        const run = delegatedTaskResultRun(runs, child.messages);
+        const run = delegatedTaskResultRun(runs, child.messages, limitedRunIds);
         if (
           run === undefined ||
           delegatedTaskTerminalStatus(run.status) === null ||
@@ -21959,7 +22029,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return true;
         return yield* childAwaitsFollowUp(child, runs, run, undefined, onPendingContinuation);
       }
-      const progress = delegatedTaskProgress(child);
+      const progress = delegatedTaskProgress(child, { limitedRunIds });
       if (progress.state !== "result_available") return true;
       if (progress.resultRun === undefined) return false;
       return yield* childAwaitsFollowUp(
@@ -22151,6 +22221,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverDelegatedTask,
     cancelDelegatedTask,
     delegatedTaskResultPending,
+    usageLimitedRunIds: readUsageLimitedRunIds,
     interruptRunFollowingRestart,
     recoveredQuestionPending: Effect.fn("OrchestratorV2.recoveredQuestionPending")(
       function (threadId, run, pendingRuntimeRequests) {
