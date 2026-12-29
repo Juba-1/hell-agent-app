@@ -7896,7 +7896,6 @@
   "d6cd96276e3373fc": "Ses paramètres enregistrés, y compris une éventuelle commande personnalisée, seront supprimés.",
   "2d27e987622232bd": ["Supprimer le fournisseur ", ["provider"], " ?"],
   "589d377cc1945adc": ["Réinitialiser le fournisseur ", ["provider"], " à ses valeurs par défaut ?"],
-  "5331d5657b1f0a31": "Ses paramètres enregistrés, y compris une éventuelle commande personnalisée, seront supprimés. Il sera aussi désactivé.",
   "434e8eab2cae6cc0": ["Impossible de démarrer ", ["command"]],
   "19f8f13ec6f2eb91": ["Installez ", ["provider"], " ou saisissez son chemin complet."],
   "6fb46dcb3fdcdc6b": ["Modifiez la commande ou effacez-la pour utiliser ", ["command"], "."],
