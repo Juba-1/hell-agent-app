@@ -148,6 +148,7 @@ export const piUsageReader: ProviderUsageReader<PiSettings, PiUsageReaderEnv> = 
   sessionIdOf: (file) => /(?:^|[\\/])[^\\/_]*_([^\\/]+)\.jsonl$/u.exec(file)?.[1],
   // Pi model IDs are `<provider>/<rate model>`.
   rateModel: (model) => model.slice(model.indexOf("/") + 1),
+  cacheKey: ({ config }) => (config && piLaunchSessionDir(config.launchArgs)) ?? "",
   directories: Effect.fn("piUsageReader.directories")(function* ({ config, environment }) {
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
@@ -166,7 +167,7 @@ export const piUsageReader: ProviderUsageReader<PiSettings, PiUsageReaderEnv> = 
   }),
 };
 
-export function piLaunchSessionDir(launchArgs: string): string | undefined {
+function piLaunchSessionDir(launchArgs: string): string | undefined {
   const resolved = resolvePiLaunchArgs(launchArgs);
   if (!resolved.ok) return undefined;
   let sessionDir: string | undefined;

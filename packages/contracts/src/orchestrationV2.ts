@@ -33,6 +33,7 @@ import {
   hasUnknownUnionTag,
   isUnknownUnionMember,
   NonNegativeInt,
+  NonNegativeUsd,
   PlanId,
   PositiveInt,
   ProjectId,
@@ -1442,6 +1443,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   claudeAttachmentBudget: Schema.optional(
     Schema.Struct({ bytesUsed: NonNegativeInt, pagesUsed: NonNegativeInt }),
   ),
+  /** The ACP session's running cost at which its next turn starts counting. Absent when unknown, as in a fork. */
+  sessionCostUsd: Schema.optional(NonNegativeUsd),
   /** MCP app notes already in the Claude session's history: note key to a digest of its text. */
   claudeDeliveredAppContext: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Digests of the T3 instructions already in this native conversation's history. */
@@ -1621,6 +1624,8 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   turnTokenUsage: Schema.optional(TurnTokenUsage),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */
   model: Schema.optional(TrimmedNonEmptyString),
+  /** The model selected when an ACP turn settled, or the agent's own choice for `default` and `auto`. Usage falls back to it without `model`. */
+  selectedModel: Schema.optional(TrimmedNonEmptyString),
   /** True when the provider dropped this turn's request before persisting it to native history. */
   promptDropped: Schema.optional(Schema.Literal(true)),
   /** True when the provider ran a command in place of the prompt, so pending history and files are still owed. */

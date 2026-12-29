@@ -55,8 +55,11 @@ const LEAST_KNOWN_SHARE = 0.9;
 
 const isUsageProvider = Schema.is(UsageProviderKind);
 
-/** The provider whose history on disk holds a driver's sessions too. */
-function usageProviderOf(driver: string): UsageProviderKind | null {
+/**
+ * The provider whose history on disk holds a driver's sessions too. Null for ACP, which has only
+ * the turns T3 Code ran.
+ */
+export function diskHistoryProviderOf(driver: string): UsageProviderKind | null {
   const provider = driver === "claudeAgent" ? "claude" : driver;
   return isUsageProvider(provider) ? provider : null;
 }
@@ -100,14 +103,17 @@ export function wrappedMachines(
   ];
 
   const list = groups
-    .map(({ environmentIds, spend }): WrappedMachine => {
+    .map(({ environmentIds, spend: read }): WrappedMachine => {
+      const spend = new Map(read);
+      // ACP usage is only turns T3 Code ran, which Wrapped counts from its own history.
+      spend.delete("acp");
       const inT3 = new Map<UsageProviderKind | null, number>();
       const byEnvironment = new Map(environmentIds.map((id) => [id, 0]));
       for (const { source, driver, usd } of claims.values()) {
         const known = byEnvironment.get(source.environmentId);
         if (known === undefined) continue;
         byEnvironment.set(source.environmentId, known + usd);
-        const provider = usageProviderOf(driver);
+        const provider = diskHistoryProviderOf(driver);
         inT3.set(provider, (inT3.get(provider) ?? 0) + usd);
       }
       let t3Usd = 0;

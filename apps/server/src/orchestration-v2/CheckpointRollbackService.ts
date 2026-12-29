@@ -41,7 +41,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { GIT_INDEX_LOCKED_DETAIL } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -512,19 +512,6 @@ export const layer: Layer.Layer<
         );
       }
 
-      const clearedNonTruncatingThread = () => {
-        const { deliveredInstructions: _discarded, ...nativeMetadata } =
-          providerThread.nativeMetadata ?? {};
-        return {
-          providerThread: {
-            ...providerThread,
-            nativeThreadRef: null,
-            nativeConversationHeadRef: null,
-            ...(providerThread.nativeMetadata === null ? {} : { nativeMetadata }),
-            status: "not_loaded" as const,
-          },
-        };
-      };
       const nothingToDiscard = runsToRollback.length === 0;
       // Work an earlier rewind to this point left running could overwrite the restored files.
       const endsKeptWork =
@@ -533,7 +520,7 @@ export const layer: Layer.Layer<
         (nothingToDiscard && !endsKeptWork) || providerNeverStarted
           ? { providerThread }
           : session === undefined
-            ? clearedNonTruncatingThread()
+            ? { providerThread: ProviderAdapter.withoutNativeSession(providerThread) }
             : yield* session.rollbackThread({
                 providerThread,
                 target: rollbackTarget,

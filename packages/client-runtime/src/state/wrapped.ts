@@ -11,6 +11,7 @@ import { UsageDay, type UsageSummary } from "@t3tools/contracts/usage";
 import { WRAPPED_UNTIL } from "@t3tools/shared/wrappedEveryone";
 import {
   type WrappedMachineSource,
+  diskHistoryProviderOf,
   wrappedMachines,
   wrappedSpendSince,
 } from "@t3tools/shared/wrappedMachines";
@@ -290,6 +291,7 @@ export function createWrappedViewAtom(options: WrappedAtomOptions) {
           summary: result.value,
           config: get(options.server.configValueAtom(environmentId)),
         })) {
+          if (diskHistoryProviderOf(driver) === null) continue;
           accessPrompts.push({ environmentId, environmentLabel: label, instanceId, driver });
         }
         // Half a scan would make T3 Code's share look too large.
@@ -308,8 +310,9 @@ export function createWrappedViewAtom(options: WrappedAtomOptions) {
                 hasUnreadAgents:
                   accessPrompts.some((prompt) => prompt.environmentId === environmentId) ||
                   config?.providers.some(
-                    ({ instanceId, enabled }) =>
+                    ({ instanceId, driver, enabled }) =>
                       enabled &&
+                      diskHistoryProviderOf(driver) !== null &&
                       config.settings.providerInstances[instanceId]?.usageAccess === "denied",
                   ) === true,
               };
