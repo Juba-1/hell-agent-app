@@ -203,6 +203,7 @@ const ACP_UNREQUESTED_CANCEL_EXIT_GRACE: Duration.Input = "3 seconds";
 const ACP_BUSY_PROMPT_RETRY_INTERVAL: Duration.Input = "1 second";
 // About 15 minutes of retries. Counting them, not clock time, leaves out host sleep.
 const ACP_BUSY_PROMPT_QUIET_RETRY_LIMIT = 900;
+const ACP_BLOCKED_PROMPT_MAX_RETRIES = 8;
 // Agents such as omp advertise a loaded session's commands shortly after answering session/load.
 const ACP_LOADED_COMMANDS_WAIT: Duration.Input = "2 seconds";
 const ACP_PROMPT_INACTIVITY_SLICE_MILLIS = 60_000;
@@ -213,6 +214,16 @@ const ACP_HOST_SLEEP_TOLERANCE_MILLIS = 10_000;
 function isAgentBusyPromptError(error: EffectAcpErrors.AcpError): boolean {
   return (
     error._tag === "AcpRequestError" && error.errorMessage.startsWith("Agent is already processing")
+  );
+}
+
+function isPromptWaitingForRequestError(
+  error: EffectAcpErrors.AcpError,
+): error is EffectAcpErrors.AcpRequestError {
+  return (
+    error._tag === "AcpRequestError" &&
+    error.code === -32603 &&
+    error.errorMessage.includes("waiting for a permission or question answer")
   );
 }
 
@@ -295,6 +306,13 @@ const ACP_PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
   "plan_removed",
   "compaction_update",
   "compaction_summary_chunk",
+]);
+
+const ACP_PROMPT_BLOCKING_REQUEST_METHODS: ReadonlySet<string> = new Set([
+  "session/request_permission",
+  "elicitation/create",
+  "session/elicitation",
+  "_session/elicitation",
 ]);
 
 const NATIVE_GOAL_TERMINAL_MARKER = /<!--\s*GOAL_(?:COMPLETE|CANCELLED)\s*-->/;
@@ -1057,6 +1075,7 @@ export interface AcpAdapterOptions {
     ) => Effect.Effect<void>;
     /** `cancelAfterPromptStarts`: Stop is holding `session/cancel` until the prompt starts. */
     readonly onCancelHeld?: () => Effect.Effect<void>;
+    readonly onPromptBlockingWait?: () => Effect.Effect<void>;
     readonly afterPromptSettledWithBackgroundWork?: () => Effect.Effect<void>;
     readonly afterPromptCallback?: () => Effect.Effect<void>;
     /** The parked-subagent poller entered (`true`) or left (`false`) its sleep between reads. */
@@ -2152,6 +2171,7 @@ interface ActiveAcpTurn {
     }
   >;
   interrupted: boolean;
+  readonly interruptSignal: Deferred.Deferred<void>;
   finalized: boolean;
   finalizedStatus: "completed" | "interrupted" | "failed" | "cancelled" | null;
   promptSettled: boolean;
@@ -3669,6 +3689,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const continuationClosed = yield* Ref.make(false);
         // Quarantine stopped-run events so they cannot wake or attach to later runs.
         const stoppedRunQuarantine = yield* Ref.make(false);
+        let stoppedRunQuarantined = false;
+        const setStoppedRunQuarantine = (value: boolean) =>
+          Effect.sync(() => {
+            stoppedRunQuarantined = value;
+          }).pipe(Effect.andThen(Ref.set(stoppedRunQuarantine, value)));
         // Tools of a turn a steering restart ended; their late or repeated end is not new work to wake for.
         const interruptedToolCallIds = yield* Ref.make<{
           readonly sessionId: string;
@@ -4091,6 +4116,96 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // Each runtime owns its unanswered agent requests, so a dead process's leftovers
         // and late callbacks never reach its replacement.
         let openAgentRequests = new Set<string>();
+        interface OpenPromptBlockingRequest {
+          readonly responseFlushed: Deferred.Deferred<void>;
+          readonly fromTransport: boolean;
+        }
+        let openPromptBlockingRequests = new Map<string, OpenPromptBlockingRequest>();
+        let promptBlockingRequestGeneration = 0;
+        const openPromptBlockingRequest = (
+          blockingRequests: Map<string, OpenPromptBlockingRequest>,
+          requestId: string,
+          fromTransport: boolean,
+        ) => {
+          let entry = blockingRequests.get(requestId);
+          if (entry === undefined) {
+            promptBlockingRequestGeneration += 1;
+            entry = {
+              responseFlushed: Deferred.makeUnsafe<void>(),
+              fromTransport,
+            };
+            blockingRequests.set(requestId, entry);
+          }
+          return entry;
+        };
+        const closePromptBlockingRequest = (
+          blockingRequests: Map<string, OpenPromptBlockingRequest>,
+          requestId: string,
+        ) =>
+          Effect.suspend(() => {
+            const entry = blockingRequests.get(requestId);
+            if (entry === undefined) return Effect.void;
+            blockingRequests.delete(requestId);
+            return Deferred.succeed(entry.responseFlushed, undefined).pipe(Effect.asVoid);
+          });
+        const clearOpenPromptBlockingRequests = (
+          blockingRequests: Map<string, OpenPromptBlockingRequest>,
+        ) =>
+          Effect.suspend(() => {
+            if (blockingRequests.size === 0) return Effect.void;
+            const pending = [...blockingRequests.values()];
+            blockingRequests.clear();
+            return Effect.forEach(
+              pending,
+              (entry) => Deferred.succeed(entry.responseFlushed, undefined),
+              { discard: true },
+            );
+          });
+        const trackingPromptBlockingRequest =
+          (blockingRequests: Map<string, OpenPromptBlockingRequest>, transportRequestId: string) =>
+          <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            Effect.suspend(() => {
+              const entry = openPromptBlockingRequest(blockingRequests, transportRequestId, false);
+              return effect.pipe(
+                // Transport-owned requests wait for onOutgoingResponse / onOutgoingResponseFailure
+                // so a waiting prompt does not race ahead of the encoded error response on stdio.
+                Effect.onError(() =>
+                  entry.fromTransport
+                    ? Effect.void
+                    : closePromptBlockingRequest(blockingRequests, transportRequestId),
+                ),
+              );
+            });
+        const hasOpenPromptBlockingRequests = () =>
+          openPromptBlockingRequests.size > 0 || agentRequests.size > 0;
+        const awaitPromptBlockingRequests = (context: ActiveAcpTurn): Effect.Effect<void> =>
+          Effect.suspend(() => {
+            if (context.interrupted || context.finalized || openPromptBlockingRequests.size === 0) {
+              return Effect.void;
+            }
+            const pending = [...openPromptBlockingRequests.values()].map(
+              (entry) => entry.responseFlushed,
+            );
+            return (options.testHooks?.onPromptBlockingWait?.() ?? Effect.void).pipe(
+              Effect.andThen(
+                Effect.raceFirst(
+                  Effect.forEach(pending, (flushed) => Deferred.await(flushed), {
+                    concurrency: "unbounded",
+                    discard: true,
+                  }),
+                  Effect.raceFirst(
+                    Deferred.await(context.completed),
+                    Deferred.await(context.interruptSignal),
+                  ),
+                ),
+              ),
+              Effect.andThen(awaitPromptBlockingRequests(context)),
+            );
+          });
+        const markTurnInterrupted = (context: ActiveAcpTurn) => {
+          context.interrupted = true;
+          return Deferred.succeed(context.interruptSignal, undefined).pipe(Effect.asVoid);
+        };
         const notePromptProgress =
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (notification?: EffectAcpSchema.SessionNotification) {
@@ -4166,6 +4281,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           pendingWirePrompts.clear();
           yield* endReleasedTools("failed");
           agentRequests.clear();
+          yield* clearOpenPromptBlockingRequests(openPromptBlockingRequests);
           yield* cancelPendingRuntimeRequests();
           const previousCarryover = yield* continuationPermit.withPermit(
             Effect.gen(function* () {
@@ -4298,6 +4414,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const makeRuntimeInput = (
           runtimeGeneration: number,
           agentRequests: Set<string>,
+          blockingRequests: Map<string, OpenPromptBlockingRequest>,
           mcpContext: AcpMcpContext,
           resumeSessionId?: string,
           onTermination: AcpAdapterRuntimeInput["onTermination"] = () =>
@@ -4329,15 +4446,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             },
             clientInfo: { name: "t3-code", version: "0.0.0" },
             onTermination: (error) =>
-              Effect.sync(() => agentRequests.clear()).pipe(Effect.andThen(onTermination(error))),
-            ...(promptInactivityTimeoutMillis === undefined
-              ? {}
-              : {
-                  onIncomingRequest: (requestId: string) =>
-                    Effect.sync(() => {
-                      agentRequests.add(requestId);
-                    }),
-                }),
+              Effect.sync(() => agentRequests.clear()).pipe(
+                Effect.andThen(clearOpenPromptBlockingRequests(blockingRequests)),
+                Effect.andThen(onTermination(error)),
+              ),
+            onIncomingRequest: (requestId: string, method: string) =>
+              Effect.sync(() => {
+                if (promptInactivityTimeoutMillis !== undefined) {
+                  agentRequests.add(requestId);
+                }
+                if (ACP_PROMPT_BLOCKING_REQUEST_METHODS.has(method)) {
+                  openPromptBlockingRequest(blockingRequests, requestId, true);
+                }
+              }),
             onUndecodableNotification: noteUndecodableNotification,
             onOutgoingResponseFailure: (requestId, error) =>
               Ref.modify(nativeResponseAcknowledgements, (current) => {
@@ -4351,7 +4472,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   Deferred.fail(entry.acknowledgement, error).pipe(Effect.asVoid),
                   updated,
                 ] as const;
-              }).pipe(Effect.flatten, Effect.andThen(closeAgentRequest(agentRequests, requestId))),
+              }).pipe(
+                Effect.flatten,
+                Effect.andThen(closePromptBlockingRequest(blockingRequests, requestId)),
+                Effect.andThen(closeAgentRequest(agentRequests, requestId)),
+              ),
             onOutgoingResponse: (requestId) =>
               Ref.modify(nativeResponseAcknowledgements, (current) => {
                 const entry = current.get(requestId);
@@ -4364,7 +4489,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   Deferred.succeed(entry.acknowledgement, undefined).pipe(Effect.asVoid),
                   updated,
                 ] as const;
-              }).pipe(Effect.flatten, Effect.andThen(closeAgentRequest(agentRequests, requestId))),
+              }).pipe(
+                Effect.flatten,
+                Effect.andThen(closePromptBlockingRequest(blockingRequests, requestId)),
+                Effect.andThen(closeAgentRequest(agentRequests, requestId)),
+              ),
             ...(nativeLogging?.requestLogger === undefined
               ? {}
               : { requestLogger: nativeLogging.requestLogger }),
@@ -8125,7 +8254,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const work = agentWork;
           // Native close sends cancelled idle before acknowledging the user's Stop.
           if (work.stopReason === "cancelled" && pendingStopCloseTurn === context) {
-            context.interrupted = true;
+            yield* markTurnInterrupted(context);
           }
           // On ACP v2, idle state_update carries the turn's usage and settles the turn before
           // followPrompt's deferred returns. Clear consumed usage on agentWork so a later turn
@@ -8759,11 +8888,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             void,
             EffectAcpErrors.AcpError
           >();
-          yield* registerNativeResponseAcknowledgement(
-            generation,
-            transportRequestId,
-            nativeResponseAcknowledgement,
-          );
           const now = yield* DateTime.now;
           const nodeId = idAllocator.derive.approvalNode({ requestId });
           const requestKind = presentation?.requestKind ?? providerRequestKind(parsed.kind);
@@ -8825,7 +8949,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(prompt === undefined ? {} : { prompt }),
             ...(approvalOptions === undefined ? {} : { options: approvalOptions }),
           };
-          yield* Ref.update(pendingRuntimeRequests, (current) => {
+          const inserted = yield* Ref.modify(pendingRuntimeRequests, (current) => {
+            if (context.interrupted || context.finalized || stoppedRunQuarantined) {
+              return [false, current] as const;
+            }
             const updated = new Map(current);
             updated.set(String(requestId), {
               type: "approval",
@@ -8838,24 +8965,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               node,
               turnItem,
             });
-            return updated;
+            return [true, updated] as const;
           });
-          yield* emitProviderEvent({
-            type: "node.updated",
-            driver,
-            node,
-          });
-          yield* emitProviderEvent({
-            type: "runtime_request.updated",
-            driver,
-            threadId: context.input.threadId,
-            runtimeRequest,
-          });
-          yield* emitProviderEvent({
-            type: "turn_item.updated",
-            driver,
-            turnItem,
-          });
+          if (!inserted) return null;
+          yield* registerNativeResponseAcknowledgement(
+            generation,
+            transportRequestId,
+            nativeResponseAcknowledgement,
+          );
+          if (!(yield* Deferred.isDone(decision))) {
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver,
+              node,
+            });
+            yield* emitProviderEvent({
+              type: "runtime_request.updated",
+              driver,
+              threadId: context.input.threadId,
+              runtimeRequest,
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver,
+              turnItem,
+            });
+          }
           return {
             context,
             decision,
@@ -8882,11 +9017,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             void,
             EffectAcpErrors.AcpError
           >();
-          yield* registerNativeResponseAcknowledgement(
-            generation,
-            transportRequestId,
-            nativeResponseAcknowledgement,
-          );
           const now = yield* DateTime.now;
           const nodeId = providerNodeId(request.nativeItemId);
           const turnItemId = providerTurnItemId(request.nativeItemId);
@@ -8950,7 +9080,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             requestId,
             questions: [...request.questions],
           };
-          yield* Ref.update(pendingRuntimeRequests, (current) => {
+          const inserted = yield* Ref.modify(pendingRuntimeRequests, (current) => {
+            if (context.interrupted || context.finalized || stoppedRunQuarantined) {
+              return [false, current] as const;
+            }
             const updated = new Map(current);
             updated.set(String(requestId), {
               type: "user_input",
@@ -8963,24 +9096,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               node,
               turnItem,
             });
-            return updated;
+            return [true, updated] as const;
           });
-          yield* emitProviderEvent({
-            type: "node.updated",
-            driver,
-            node,
-          });
-          yield* emitProviderEvent({
-            type: "runtime_request.updated",
-            driver,
-            threadId: context.input.threadId,
-            runtimeRequest,
-          });
-          yield* emitProviderEvent({
-            type: "turn_item.updated",
-            driver,
-            turnItem,
-          });
+          if (!inserted) return null;
+          yield* registerNativeResponseAcknowledgement(
+            generation,
+            transportRequestId,
+            nativeResponseAcknowledgement,
+          );
+          if (!(yield* Deferred.isDone(answers))) {
+            yield* emitProviderEvent({
+              type: "node.updated",
+              driver,
+              node,
+            });
+            yield* emitProviderEvent({
+              type: "runtime_request.updated",
+              driver,
+              threadId: context.input.threadId,
+              runtimeRequest,
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver,
+              turnItem,
+            });
+          }
           return {
             answers,
             context,
@@ -9000,10 +9141,24 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }
             return yield* runRuntimeCallbackAtGeneration(
               generation,
-              beginUserInputRequest(makeRequest, generation, transportRequestId),
+              Effect.gen(function* () {
+                const currentTurn = yield* Ref.get(activeTurn);
+                if (
+                  (yield* Ref.get(stoppedRunQuarantine)) ||
+                  currentTurn === null ||
+                  currentTurn.interrupted ||
+                  currentTurn.finalized
+                ) {
+                  return null;
+                }
+                return yield* beginUserInputRequest(makeRequest, generation, transportRequestId);
+              }),
             ).pipe(
               Effect.flatMap((pending) => {
                 if (Option.isNone(pending)) return Effect.never;
+                if (pending.value === null) {
+                  return Effect.succeed({ answers: null, acknowledgeNativeResponse: Effect.void });
+                }
                 const { answers, requestId } = pending.value;
                 return Deferred.await(answers).pipe(
                   Effect.flatMap((result) =>
@@ -9662,6 +9817,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const wireAcpRuntimeHandlers = Effect.fnUntraced(function* (
           targetRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"],
           handlerGeneration: number,
+          blockingRequests: Map<string, OpenPromptBlockingRequest>,
           /** Set for a replacement, which wires MCP, terminals and session updates on its own. */
           replacementScope?: Scope.Scope,
         ) {
@@ -9714,6 +9870,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           yield* targetRuntime.handleRequestPermission((nativeParams, requestContext) =>
             Effect.gen(function* () {
+              const transportRequestId = requestContext.requestId;
               if (
                 postSettleContinuationEnabled &&
                 flavor.wakeOnDetachedRequest &&
@@ -9729,7 +9886,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       trackedTurn.tools.get(nativeParams.toolCall.toolCallId),
                     )
                   : nativeParams;
-              const transportRequestId = requestContext.requestId;
               const permissionQuestion = flavor.extractPermissionQuestion?.(params);
               if (permissionQuestion !== undefined) {
                 const userInput = yield* requestUserInputWithAdmission(
@@ -9780,20 +9936,36 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 trackedTurn !== null && params.sessionId === (yield* Ref.get(activeSessionId))
                   ? trackedTurn.tools.get(params.toolCall.toolCallId)
                   : undefined;
-              if (
+              const awaitedRequestTurn =
                 (followsAgentWorkState &&
                   dispositionFor(latestRuntimePolicy, policyRequest(arrivalTool)) === "ask") ||
-                (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
-              ) {
-                if (!(yield* awaitRequestTurn(handlerGeneration)))
+                (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest);
+              if (awaitedRequestTurn) {
+                if (!(yield* awaitRequestTurn(handlerGeneration))) {
                   return { outcome: { outcome: "cancelled" } } as const;
+                }
               }
               const admitted = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
                 Effect.gen(function* () {
-                  const context = followsAgentWorkState
-                    ? yield* Ref.get(activeTurn)
-                    : yield* activeContext;
+                  const active = yield* Ref.get(activeTurn);
+                  if (
+                    (yield* Ref.get(stoppedRunQuarantine)) ||
+                    active?.interrupted === true ||
+                    active?.finalized === true
+                  ) {
+                    return {
+                      _tag: "Immediate" as const,
+                      response: { outcome: { outcome: "cancelled" } } as const,
+                    };
+                  }
+                  if (active === null && awaitedRequestTurn && !followsAgentWorkState) {
+                    return {
+                      _tag: "Immediate" as const,
+                      response: { outcome: { outcome: "cancelled" } } as const,
+                    };
+                  }
+                  const context = followsAgentWorkState ? active : yield* activeContext;
                   const disposition = dispositionFor(
                     context?.input.runtimePolicy ?? latestRuntimePolicy,
                     policyRequest(
@@ -9811,14 +9983,21 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }
                   const approvalContext = yield* activeContext;
                   yield* applySteerBoundaryPermissionRequest(approvalContext, params);
+                  const pending = yield* beginApprovalRequest(
+                    approvalContext,
+                    params,
+                    handlerGeneration,
+                    transportRequestId,
+                  );
+                  if (pending === null) {
+                    return {
+                      _tag: "Immediate" as const,
+                      response: { outcome: { outcome: "cancelled" } } as const,
+                    };
+                  }
                   return {
                     _tag: "Pending" as const,
-                    pending: yield* beginApprovalRequest(
-                      approvalContext,
-                      params,
-                      handlerGeneration,
-                      transportRequestId,
-                    ),
+                    pending,
                   };
                 }),
               );
@@ -9896,6 +10075,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }),
               ),
               holdingAgentRequest(handlerGeneration, nativeParams),
+              trackingPromptBlockingRequest(blockingRequests, requestContext.requestId),
             ),
           );
           yield* targetRuntime.handleElicitation((params, requestContext) =>
@@ -9994,7 +10174,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                             : { action: "accept", content };
                         },
                       };
-              if (form === undefined) return { action: "decline" } as const;
+              if (form === undefined) {
+                return { action: "decline" } as const;
+              }
 
               const userInput = yield* requestUserInputWithAdmission(
                 handlerGeneration,
@@ -10021,7 +10203,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   : form.respond(userInput.answers);
               yield* userInput.acknowledgeNativeResponse;
               return response;
-            }).pipe(holdingAgentRequest(handlerGeneration)),
+            }).pipe(
+              holdingAgentRequest(handlerGeneration),
+              trackingPromptBlockingRequest(blockingRequests, requestContext.requestId),
+            ),
           );
           if (flavor.registerExtensions !== undefined) {
             yield* flavor.registerExtensions({
@@ -10103,9 +10288,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           openAgentRequests = new Set();
+          const previousBlockingRequests = openPromptBlockingRequests;
+          openPromptBlockingRequests = new Map();
+          yield* clearOpenPromptBlockingRequests(previousBlockingRequests);
           runtime = yield* flavor
             .makeRuntime(
-              makeRuntimeInput(runtimeGeneration, openAgentRequests, mcpContext, resumeSessionId),
+              makeRuntimeInput(
+                runtimeGeneration,
+                openAgentRequests,
+                openPromptBlockingRequests,
+                mcpContext,
+                resumeSessionId,
+              ),
             )
             .pipe(
               Effect.provideService(Scope.Scope, runtimeScope),
@@ -10122,7 +10316,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
           const startup = Effect.gen(function* () {
             yield* spawnAcpRuntime(threadId, resumeSessionId);
-            yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
+            yield* wireAcpRuntimeHandlers(
+              runtime,
+              yield* Ref.get(runtimeCallbackGeneration),
+              openPromptBlockingRequests,
+            );
             return yield* runtime.start();
           });
           return yield* (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
@@ -10132,7 +10330,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
 
         const restartAcpRuntime = Effect.fnUntraced(function* (threadId: ThreadId | null) {
           yield* spawnAcpRuntime(threadId);
-          yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
+          yield* wireAcpRuntimeHandlers(
+            runtime,
+            yield* Ref.get(runtimeCallbackGeneration),
+            openPromptBlockingRequests,
+          );
         });
 
         const startReplacementAcpRuntime = Effect.fnUntraced(function* (threadId: ThreadId | null) {
@@ -10145,6 +10347,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const replacementScope = yield* Scope.make();
           const replacementStartedAt = yield* Clock.currentTimeMillis;
           const replacementAgentRequests = new Set<string>();
+          const replacementBlockingRequests = new Map<string, OpenPromptBlockingRequest>();
           type CandidateLifecycle =
             | { readonly _tag: "Starting" }
             | { readonly _tag: "Terminated"; readonly error: EffectAcpErrors.AcpError }
@@ -10181,6 +10384,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 makeRuntimeInput(
                   replacementGeneration,
                   replacementAgentRequests,
+                  replacementBlockingRequests,
                   mcpContext,
                   undefined,
                   handleCandidateTermination,
@@ -10207,6 +10411,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ),
           );
           if (Exit.isFailure(replacementExit)) {
+            yield* clearOpenPromptBlockingRequests(replacementBlockingRequests);
             yield* runtimeCallbackPermit.withPermit(
               quarantineNativeTransportAtGeneration(replacementGeneration),
             );
@@ -10222,6 +10427,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   yield* wireAcpRuntimeHandlers(
                     replacementExit.value.replacementRuntime,
                     replacementGeneration,
+                    replacementBlockingRequests,
                     replacementScope,
                   );
                   const lifecycle = yield* Ref.modify(
@@ -10241,6 +10447,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   runtimeThreadId = threadId;
                   runtimeMcpBridge = replacementMcpBridge;
                   openAgentRequests = replacementAgentRequests;
+                  const previousBlockingRequests = openPromptBlockingRequests;
+                  openPromptBlockingRequests = replacementBlockingRequests;
+                  yield* clearOpenPromptBlockingRequests(previousBlockingRequests);
                   yield* Ref.set(runtimeCallbackGeneration, replacementGeneration);
                   prepareTerminalEnvironment(
                     yield* readSessionTerminalEnvironment(threadId),
@@ -10311,7 +10520,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             Effect.gen(function* () {
               yield* Ref.update(continuationGeneration, (value) => value + 1);
               if (!(yield* Ref.get(runtimeRestartRequired))) {
-                yield* Ref.set(stoppedRunQuarantine, false);
+                yield* setStoppedRunQuarantine(false);
               }
               yield* Ref.set(interruptedToolCallIds, null);
               yield* Ref.set(wakeBuffer, []);
@@ -11070,7 +11279,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* continuationPermit.withPermit(
             Effect.gen(function* () {
               yield* Ref.update(continuationGeneration, (value) => value + 1);
-              yield* Ref.set(stoppedRunQuarantine, true);
+              yield* setStoppedRunQuarantine(true);
               agentBackgroundWork = null;
               holdExpiredCommandIds.clear();
               yield* Ref.set(wakeBuffer, []);
@@ -11707,6 +11916,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (backgroundActivity !== undefined) return "skipped" as const;
                 context.unsettledReplyVerifyFiber = undefined;
                 openAgentRequests.clear();
+                yield* clearOpenPromptBlockingRequests(openPromptBlockingRequests);
                 yield* quarantineNativeTransportAtGeneration(runtimeGeneration);
                 yield* advanceRuntimeCallbackGeneration;
                 yield* requireRuntimeRestart;
@@ -11901,6 +12111,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
               context.inactivityWatchdog = undefined;
               openAgentRequests.clear();
+              yield* clearOpenPromptBlockingRequests(openPromptBlockingRequests);
               yield* quarantineNativeTransportAtGeneration(generation);
               yield* advanceRuntimeCallbackGeneration;
               yield* requireRuntimeRestart;
@@ -12946,6 +13157,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               unawaitedToolCallIds: new Set(),
               plans: new Map(),
               interrupted: false,
+              interruptSignal: yield* Deferred.make<void>(),
               finalized: false,
               finalizedStatus: null,
               promptSettled: false,
@@ -12995,7 +13207,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             }
             yield* Ref.set(activeTurn, context);
             yield* Ref.set(lastPromptedTurn, context);
-            yield* Ref.set(stoppedRunQuarantine, false);
+            yield* setStoppedRunQuarantine(false);
             yield* Ref.set(interruptedToolCallIds, null);
             const runningTurn = providerTurnPayload(context, "running", null);
             yield* emitProviderEvent({
@@ -13212,12 +13424,39 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               context,
               (superseded) =>
                 compactSession === undefined
-                  ? sendPromptWhenIdle(
-                      context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
-                      busyRetryLimitPaused(context),
-                      superseded,
-                    )
+                  ? Effect.gen(function* () {
+                      let blockedRetries = 0;
+                      while (true) {
+                        yield* awaitPromptBlockingRequests(context);
+                        if (context.interrupted || context.finalized) {
+                          return { stopReason: "cancelled" as const };
+                        }
+                        const blockingGenerationBefore = promptBlockingRequestGeneration;
+                        const attempt = yield* Effect.result(
+                          sendPromptWhenIdle(
+                            context,
+                            () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                            busyRetryLimitPaused(context),
+                            superseded,
+                          ),
+                        );
+                        if (Result.isSuccess(attempt)) return attempt.success;
+                        const error = attempt.failure;
+                        if (
+                          !isPromptWaitingForRequestError(error) ||
+                          context.interrupted ||
+                          context.finalized ||
+                          superseded() ||
+                          flavor.restartRuntimeAfterPromptError?.(error) === true ||
+                          blockedRetries >= ACP_BLOCKED_PROMPT_MAX_RETRIES ||
+                          (!hasOpenPromptBlockingRequests() &&
+                            promptBlockingRequestGeneration === blockingGenerationBefore)
+                        ) {
+                          return yield* error;
+                        }
+                        blockedRetries += 1;
+                      }
+                    })
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
                       Effect.andThen(compactSession.compact(runtime, requestedSessionId)),
                       Effect.as({
@@ -13589,7 +13828,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             // A session released mid-prompt (worktree handoff) never sees its prompt settle.
             const openTurn = yield* Ref.get(activeTurn);
             if (openTurn !== null && !openTurn.finalized) {
-              openTurn.interrupted = true;
+              yield* markTurnInterrupted(openTurn);
               yield* finalizeTurn(openTurn, "interrupted");
             }
             const requests = [...(yield* Ref.get(pendingRuntimeRequests)).values()];
@@ -14157,13 +14396,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                             // Callbacks can settle the turn while close is awaiting confirmation.
                             const context = yield* Ref.get(activeTurn);
                             const carryover = yield* Ref.get(carryoverSubagents);
-                            yield* Ref.set(stoppedRunQuarantine, true);
+                            yield* setStoppedRunQuarantine(true);
                             yield* requireRuntimeRestart;
                             agentWork = null;
                             agentRequests.clear();
                             nativeChildren.clear();
                             yield* quarantineStoppedRun();
-                            if (context !== null) context.interrupted = true;
+                            if (context !== null) yield* markTurnInterrupted(context);
                             yield* cancelPendingRuntimeRequests();
                             yield* terminalizeCarryoverSubagents(carryover);
                             if (context !== null) {
@@ -14267,7 +14506,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     if (transition === undefined) return;
                     const { context, restartRuntime, settledSoftInterrupt } = transition;
                     const runTransition = Effect.gen(function* () {
-                      context.interrupted = true;
+                      yield* markTurnInterrupted(context);
                       if (turnInput.requestRuntimeRestart === true) {
                         yield* quarantineStoppedRun();
                       }
