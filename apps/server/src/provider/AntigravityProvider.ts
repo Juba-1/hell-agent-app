@@ -427,6 +427,14 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const republish = yield* Deferred.make<Effect.Effect<ServerProvider>>();
   const applyUsageLimits = yield* Deferred.make<ManagedServerProvider["applyUsageLimits"]>();
   const scope = yield* Effect.scope;
+  const republishUsage = Deferred.await(republish).pipe(
+    Effect.flatten,
+    Effect.provideService(PublishingUsage, true),
+  );
+  const republishUsageInScope = republishUsage.pipe(
+    Effect.ignoreCause({ log: true }),
+    Effect.forkIn(scope),
+  );
   // API-key and Agent Platform sign-ins have no quota: the probe reports them unsupported
   // without reading a sign-in, so they never ask for access.
   const usageAccess = usesCredentials
@@ -480,14 +488,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           }),
         ),
         // Enrichment cannot change published limits; a health check publishes them.
-        Effect.andThen(
-          Deferred.await(republish).pipe(
-            Effect.flatten,
-            Effect.provideService(PublishingUsage, true),
-            Effect.ignoreCause({ log: true }),
-            Effect.forkIn(scope),
-          ),
-        ),
+        Effect.andThen(republishUsageInScope),
         // The access-change refresh clears and publishes denied state together.
         Effect.when(usageAccess),
       ),
@@ -669,11 +670,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
 
   // Publish cleared limits before reading the new account so a failed read cannot retain them.
   const publishClearedAccount = Effect.interruptible(
-    Deferred.await(republish).pipe(
-      Effect.flatten,
-      Effect.provideService(PublishingUsage, true),
-      Effect.ignoreCause({ log: true }),
-    ),
+    republishUsage.pipe(Effect.ignoreCause({ log: true })),
   ).pipe(
     Effect.ensuring(Effect.sync(() => void (pendingAccountClears -= 1))),
     Effect.andThen(SubscriptionRef.get(metadata)),
@@ -823,7 +820,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     yield* onSessionStarted(
       started,
       cwd,
-      { resumed: started.sessionId === resumeSessionId },
+      cwd === undefined ? undefined : { resumed: started.sessionId === resumeSessionId },
       startup,
     );
     return started;
@@ -917,12 +914,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     thinkingLevels.clear();
     defaultModelSlug = undefined;
     // Enrichment keeps published limits, so only a health check removes the old account's.
-    yield* Deferred.await(republish).pipe(
-      Effect.flatten,
-      Effect.provideService(PublishingUsage, true),
-      Effect.ignoreCause({ log: true }),
-      Effect.forkIn(scope),
-    );
+    yield* republishUsageInScope;
     yield* rememberRuntimeModes;
   });
 
@@ -997,12 +989,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         }),
       ),
       Effect.andThen(rememberRuntimeModes),
-      Effect.andThen(
-        Deferred.await(republish).pipe(
-          Effect.flatten,
-          Effect.provideService(PublishingUsage, true),
-        ),
-      ),
+      Effect.andThen(republishUsage),
       Effect.asVoid,
     ),
     onSignedOut: clearAccountMetadata(),
