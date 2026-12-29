@@ -13,12 +13,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Record from "effect/Record";
-import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
-import * as GitRemoteEnvironment from "../../vcs/GitRemoteEnvironment.ts";
+import * as GitAccountConfig from "../../vcs/GitAccountConfig.ts";
 import { EXCLUDE_NUL_FILES, isNulFileFailure } from "../../vcs/gitNulFiles.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
@@ -387,7 +385,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostPlatform = yield* HostProcess.Platform;
-  const remoteEnvironment = yield* GitRemoteEnvironment.GitRemoteEnvironment;
+  const accountConfig = yield* GitAccountConfig.GitAccountConfig;
   // Per-repository claim lock: serializes branch updates and worktree creation per repo,
   // while network submodule clones run outside it on the already-claimed worktree. Each
   // repository's `worktree remove` acts only on its own worktrees, so separate repos never race.
@@ -440,12 +438,6 @@ const make = Effect.gen(function* () {
 
   const out = (cwd: string, args: ReadonlyArray<string>) =>
     git(cwd, args).pipe(Effect.map((result) => result.stdout.trim()));
-
-  /** Only for commands that contact the remote: a checkout may run filters the sender chose. */
-  const accountEnv = (cwd: string, remoteUrl: Effect.Effect<string | null>) =>
-    remoteEnvironment
-      .forRemote(cwd, remoteUrl)
-      .pipe(Effect.map(Record.map((value) => Redacted.value(value))));
 
   const outPath = (cwd: string, args: ReadonlyArray<string>) =>
     git(cwd, args).pipe(Effect.map((result) => result.stdout.replace(/\r?\n$/, "")));
@@ -1890,6 +1882,7 @@ const make = Effect.gen(function* () {
             ...(yield* readSubmoduleHookDisables(parentDir, parentGitDir, sub.name, sub.url)),
           ]).entries(),
         );
+        const accounts = yield* accountConfig.read;
         const cloneEnv = withGitConfigs(
           { ...NON_INTERACTIVE_ENV, GIT_PROTOCOL_FROM_USER: "0" },
           [
@@ -1899,13 +1892,13 @@ const make = Effect.gen(function* () {
             ["submodule.recurse", "false"],
             ["init.defaultBranch", SUBMODULE_PROBE_BRANCH],
             ["init.templateDir", ""],
+            ...accounts,
           ],
           hostPlatform,
         );
         yield* fileSystem
           .makeDirectory(path.dirname(modDir), { recursive: true })
           .pipe(Effect.mapError((cause) => failCheckout(cause)));
-        const subAccountEnv = yield* accountEnv(parentDir, Effect.succeed(sub.url));
         yield* git(
           parentDir,
           [
@@ -1922,7 +1915,7 @@ const make = Effect.gen(function* () {
             sub.url,
             subDir,
           ],
-          { env: { ...cloneEnv, ...subAccountEnv }, timeoutMs: yield* remainingTimeout },
+          { env: cloneEnv, timeoutMs: yield* remainingTimeout },
         ).pipe(Effect.mapError((error) => failCheckout(error.cause ?? error)));
 
         const hasGit = yield* fileSystem
@@ -1943,6 +1936,7 @@ const make = Effect.gen(function* () {
             ...subHookDisables,
             ["protocol.ext.allow", "never"],
             ["submodule.recurse", "false"],
+            ...accounts,
           ],
           hostPlatform,
         );
@@ -1951,7 +1945,7 @@ const make = Effect.gen(function* () {
             subDir,
             [...NO_HOOKS_ARGS, "fetch", "--quiet", "--no-tags", "origin", sub.sha],
             {
-              env: { ...subEnv, ...subAccountEnv },
+              env: subEnv,
               timeoutMs: yield* remainingTimeout,
             },
           ).pipe(Effect.mapError((error) => failCheckout(error.cause ?? error)));
@@ -2090,12 +2084,9 @@ const make = Effect.gen(function* () {
         const candidates = [
           ...new Set([...preferred.filter((name) => name !== null), ...remotes]),
         ].filter((name) => remotes.includes(name));
+        const env = withGitConfigs(noHooksEnv, yield* accountConfig.read, hostPlatform);
         let verified = false;
         for (const name of candidates) {
-          const remoteUrl = out(repoRoot, ["ls-remote", "--get-url", "--", name]).pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          const env = { ...noHooksEnv, ...(yield* accountEnv(repoRoot, remoteUrl)) };
           yield* git(
             repoRoot,
             [...NO_HOOKS_ARGS, "fetch", "--quiet", "--no-recurse-submodules", name],
