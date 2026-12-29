@@ -9060,5 +9060,13 @@
   "57cdf8a072906efa": ["Różnie · nie sprawdzono ", ["environment"]],
   "b6a3887f9f88accc": ["Różnie · połączono na ", ["count"], " z ", ["total"]],
   "48f84d1e9a268072": ["Różnie · zalogowano na ", ["count"], " z ", ["total"]],
-  "e093287cf174e3bb": "Brak uprawnień do zmiany"
+  "e093287cf174e3bb": "Brak uprawnień do zmiany",
+  "858c1ce9c11c3d3b": "Rozszerzenie przeglądarki",
+  "990bf87c57dceaf0": ["Czeka na Ciebie w ", ["browser"], ": ", ["reason"]],
+  "77d16d33aab9e180": "Przeglądarka używana przez ten wątek jest offline.",
+  "b0cd94f0883e79c6": ["Agent chce otworzyć ", ["origin"], " w przeglądarce ", ["browser"], "."],
+  "9bf24d5402b462ce": "Zezwól",
+  "3fb87663d8f8e876": "Odmów",
+  "b0a959d075326d75": "Użyj wbudowanego podglądu",
+  "b2aac709fba8e183": ["Używana przeglądarka: ", ["browser"]]
 }
