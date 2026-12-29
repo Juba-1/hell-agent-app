@@ -1336,7 +1336,6 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
   it.effect.each([
     {
       decision: "accept" as const,
-      key: "approval_choice",
       field: {
         type: "string" as const,
         enum: ["ALLOW_ONCE", "ALLOW_AUDIENCE_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
@@ -1351,7 +1350,6 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
     },
     {
       decision: "acceptForSession" as const,
-      key: "approval_choice",
       field: {
         type: "string" as const,
         enum: ["allow_for_session", "deny"],
@@ -1365,13 +1363,12 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
     },
     {
       decision: "accept" as const,
-      key: "approve",
-      field: { type: "boolean" as const, default: true },
-      expected: { action: "accept", content: { approve: true } },
+      field: { type: "boolean" as const, title: "Approve sending this email?", default: true },
+      expected: { action: "accept", content: { approval_choice: true } },
     },
   ])(
-    "waits for the only valid MCP grant ($key, $decision) in Full access",
-    ({ decision, field, key, expected }) =>
+    "waits for the only valid MCP grant ($field.type, $decision) in Full access",
+    ({ decision, field, expected }) =>
       Effect.gen(function* () {
         let reply: unknown;
         const { harness, thread } = yield* openCodexHarness({
@@ -1387,8 +1384,8 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
                   message: "Send to dana@example.com?",
                   requestedSchema: {
                     type: "object",
-                    properties: { [key]: field },
-                    required: [key],
+                    properties: { approval_choice: field },
+                    required: ["approval_choice"],
                   },
                 });
                 yield* controller.completeTurn({ threadId, turnId, status: "completed" });
