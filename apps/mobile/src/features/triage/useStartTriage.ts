@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { TRIAGE_CLI_COMMAND } from "@t3tools/client-runtime/help";
 import * as Function from "effect/Function";
 import {
   isAtomCommandInterrupted,
@@ -20,8 +21,6 @@ import {
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { usePrepareTriage } from "./usePrepareTriage";
 
-const CLI_COMMAND = "npx t3 triage";
-
 /**
  * In-app `t3 triage`, as on web: the server writes the session files and
  * clones the matching source, then a No project draft opens with the prompt.
@@ -37,13 +36,16 @@ export function useStartTriage() {
   const fail = (message: string) =>
     Dialog.alert(
       gt`Could not start triage`,
-      gt`${{ message }} Run ${{ command: CLI_COMMAND }} in a terminal on that machine instead.`,
+      gt`${{ message }} Run ${{ command: TRIAGE_CLI_COMMAND }} in a terminal on that machine instead.`,
       [
         {
           text: gt`Copy command`,
           onPress: () =>
-            void Clipboard.setStringAsync(CLI_COMMAND).catch(() =>
-              Dialog.alert(gt`Could not copy`, gt`Type ${{ command: CLI_COMMAND }} instead.`),
+            void Clipboard.setStringAsync(TRIAGE_CLI_COMMAND).catch(() =>
+              Dialog.alert(
+                gt`Could not copy`,
+                gt`Type ${{ command: TRIAGE_CLI_COMMAND }} instead.`,
+              ),
             ),
         },
         { text: gt`OK`, style: "cancel" },
@@ -57,7 +59,11 @@ export function useStartTriage() {
     return state?.routes[state.index];
   };
 
-  return async (environmentId: EnvironmentId) => {
+  return async (environmentId: EnvironmentId | null) => {
+    if (environmentId === null) {
+      fail(gt`T3 Code is not connected to a machine that supports this.`);
+      return;
+    }
     // If the user goes elsewhere while this waits, the draft stays closed
     // instead of pulling them away. Split view changes params, not the route.
     const startRoute = activeRoute();
