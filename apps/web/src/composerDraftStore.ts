@@ -125,6 +125,7 @@ import { useShallow } from "zustand/react/shallow";
 import { draftModelSelectionApplies } from "./lib/chatThreadActions";
 import { createComposerDraftImageStorage } from "./lib/composerDraftImageStorage";
 import { createDeferredStorage, createMemoryStorage, mergeTabRecord } from "./lib/storage";
+import { randomUUID } from "./lib/utils";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
@@ -173,7 +174,7 @@ interface ComposerDraftWrite {
 let composerDraftLoadedState: PersistedComposerDraftStoreState | null = null;
 let composerDraftLastWrite: ComposerDraftWrite | null = null;
 let composerDraftPendingWrite: ComposerDraftWrite | null = null;
-// Drafts sent or cleared here since the last save. What is typed next is a new message,
+// Drafts sent, moved or cleared here since the last save. What is typed next is a new message,
 // so it must not take over images another tab saved for the old one. A draft restored
 // unchanged (undo, failed send) equals the last save and is skipped like any unedited draft.
 const composerDraftClearedKeys = new Set<string>();
@@ -196,6 +197,27 @@ export function readStoredComposerDrafts() {
   return Object.values(readStoredComposerDraftState()?.draftsByThreadKey ?? {});
 }
 
+/** Takes over another tab's file list, dropping the chips of files it removed. */
+function withSavedFiles(
+  draft: PersistedComposerThreadDraftState,
+  savedFiles: PersistedComposerThreadDraftState["files"],
+): PersistedComposerThreadDraftState {
+  const { files = [], ...rest } = draft;
+  const savedIds = new Set(savedFiles?.map(({ id }) => id));
+  const removed = files.filter(({ id }) => !savedIds.has(id));
+  return {
+    ...rest,
+    prompt:
+      removed.length > 0
+        ? removeInlineContextReference(
+            draft.prompt,
+            new Set(removed.map(({ id }) => toKindScopedComposerContextId("file", id))),
+          ).prompt
+        : draft.prompt,
+    ...(savedFiles ? { files: savedFiles } : {}),
+  };
+}
+
 /** Writes only what this tab changed since its last write over what other tabs saved since. */
 function mergeComposerDraftStates(
   stored: PersistedComposerDraftStoreState,
@@ -212,15 +234,31 @@ function mergeComposerDraftStates(
       stored.draftsByThreadKey,
       local.draftsByThreadKey,
       baseline.draftsByThreadKey,
-      // An edit that leaves this tab's images alone keeps the ones another tab added, replaced or
-      // removed. A message typed after a send has no images of its own and must not gain any.
-      (draft, previous, saved, key) =>
-        (draft.attachments.length > 0 || !cleared.has(key)) &&
-        persistedComposerDraftHasUserContent(previous) &&
-        persistedComposerDraftHasUserContent(draft) &&
-        Equal.equals(draft.attachments, previous.attachments)
-          ? { ...draft, attachments: saved?.attachments ?? [] }
-          : draft,
+      // An edit that leaves this tab's images or files alone keeps the ones another tab added,
+      // replaced or removed. A message typed after a send must not gain any from the sent one.
+      (draft, previous, saved, key) => {
+        if (
+          saved === previous ||
+          !persistedComposerDraftHasUserContent(previous) ||
+          !persistedComposerDraftHasUserContent(draft)
+        ) {
+          return draft;
+        }
+        const savedImages = saved?.attachments ?? [];
+        const merged =
+          (draft.attachments.length > 0 || !cleared.has(key)) &&
+          Equal.equals(draft.attachments, previous.attachments) &&
+          !Equal.equals(draft.attachments, savedImages)
+            ? { ...draft, attachments: savedImages }
+            : draft;
+        return saved !== undefined &&
+          !cleared.has(key) &&
+          saved.messageKey === draft.messageKey &&
+          Equal.equals(draft.files, previous.files) &&
+          !Equal.equals(draft.files, saved.files)
+          ? withSavedFiles(merged, saved.files)
+          : merged;
+      },
     ),
     draftThreadsByThreadKey: mergeTabRecord(
       stored.draftThreadsByThreadKey,
@@ -262,6 +300,16 @@ function serializeComposerDraftState(value: StorageValue<ComposerPersistState>):
   );
   const merged =
     stored && baseline ? mergeComposerDraftStates(stored, local, baseline, cleared) : local;
+  // After the merge, so that a restored draft still counts as unedited in it.
+  for (const key of cleared) {
+    const draft = local.draftsByThreadKey[key];
+    if (!draft) continue;
+    const next = { ...draft, messageKey: randomUUID() };
+    for (const { draftsByThreadKey: drafts } of [local, merged]) {
+      const saves: Record<string, PersistedComposerThreadDraftState> = drafts;
+      if (saves[key] === draft) saves[key] = next;
+    }
+  }
   const { state, images } = composerDraftImages.extract(merged);
   const text = JSON.stringify({ state, version: value.version });
   composerDraftPendingWrite = { text, local, merged, images, cleared };
@@ -422,6 +470,8 @@ type PersistedTerminalContextDraft = typeof PersistedTerminalContextDraft.Type;
 
 const PersistedComposerThreadDraftState = Schema.Struct({
   prompt: Schema.String,
+  /** New for each message, so a tab still showing a sent one cannot add its files to the next. */
+  messageKey: Schema.optionalKey(Schema.String),
   attachments: Schema.Array(PersistedComposerImageAttachment),
   files: Schema.optionalKey(Schema.Array(PersistedComposerDraftFileAttachment)),
   terminalContexts: Schema.optionalKey(Schema.Array(PersistedTerminalContextDraft)),
@@ -546,6 +596,8 @@ const contextInsertionHandlers = new Map<string, ComposerContextInsertionHandler
 
 export interface ComposerThreadDraftState {
   prompt: string;
+  /** `messageKey` as loaded from storage. Later saves carry it over from the save before them. */
+  loadedMessageKey?: string;
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
   nonPersistedImageIds: string[];
@@ -2471,6 +2523,9 @@ function normalizePersistedDraftsByThreadId(
             })();
     nextDraftsByThreadKey[normalizedThreadKey] = {
       prompt,
+      ...(typeof draftCandidate.messageKey === "string"
+        ? { messageKey: draftCandidate.messageKey }
+        : {}),
       attachments,
       ...(files.length > 0 ? { files } : {}),
       ...(terminalContexts.length > 0 ? { terminalContexts } : {}),
@@ -2692,6 +2747,16 @@ export function partializeComposerDraftStoreState(
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
       ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
     };
+    const previous = baseline?.draftsByThreadKey[threadKey];
+    // Tabs share a missing key on a message saved before keys existed. Saved settings alone are
+    // no message, so what is typed over them must not match one.
+    const messageKey = baseline
+      ? previous
+        ? previous.messageKey
+        : randomUUID()
+      : (draft.loadedMessageKey ??
+        (persistedComposerDraftHasUserContent(persistedDraft) ? undefined : randomUUID()));
+    if (messageKey) persistedDraft.messageKey = messageKey;
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
   const persistedDraftThreadsByThreadKey: Types.DeepMutable<
@@ -2973,6 +3038,7 @@ function toHydratedThreadDraft(
       ...(persistedDraft.environmentContexts ?? []).map(environmentContextReference),
       ...files.map(fileContextReference),
     ]),
+    ...(persistedDraft.messageKey ? { loadedMessageKey: persistedDraft.messageKey } : {}),
     images,
     files,
     nonPersistedImageIds: [],
@@ -4907,6 +4973,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               { ...destination, ...composerDraftContent(source), movedFromDraftKey: fromKey },
               destinationEnvironmentId,
             );
+            composerDraftClearedKeys.add(fromKey);
             // Moved images still use these blob URLs at the destination; do not revoke them.
             const nextSource: ComposerThreadDraftState = {
               ...source,
