@@ -12,6 +12,11 @@ const LIST_ITEM_START_PATTERN = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]/;
 const SECTION_TITLE_PATTERN = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|\*\*(?:[^*]|\*(?!\*))+\*\*:?$)/;
 // Unindented ATX headings end preceding paragraphs and lists without blank lines; bold lines do not.
 const TOP_LEVEL_HEADING_PATTERN = /^#{1,6}(?:[ \t]|$)/;
+// A pipe is required, so a thematic break never matches.
+const TABLE_DELIMITER_PATTERN =
+  /^ {0,3}(?![ \t])(?=.*\|)\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/;
+// Headings, quotes and list items end a table even when they contain a pipe.
+const TABLE_INTERRUPT_PATTERN = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])[ \t])/;
 
 // Matches LIST_ITEM_START_PATTERN on the trimmed partial line without copying it.
 const PARTIAL_LIST_ITEM_START_PATTERN = /[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t][ \t\r]*[^ \t\r]/y;
@@ -28,6 +33,7 @@ interface AssistantTextScan {
   } | null;
   readonly boundary: number;
   readonly titleAwaitingContent: boolean;
+  readonly table: "none" | "header" | "body";
 }
 
 const EMPTY_SCAN: AssistantTextScan = {
@@ -36,6 +42,7 @@ const EMPTY_SCAN: AssistantTextScan = {
   openFence: null,
   boundary: -1,
   titleAwaitingContent: false,
+  table: "none",
 };
 
 function trimLineEnd(text: string, start: number, end: number): string {
@@ -89,7 +96,9 @@ export function extendsPrefix(text: string, prefix: string): boolean {
 function advanceScan(previous: AssistantTextScan, text: string): AssistantTextScan {
   if (text === previous.text) return previous;
   const resumed = extendsPrefix(text, previous.text);
-  let { openFence, boundary, lineStart, titleAwaitingContent } = resumed ? previous : EMPTY_SCAN;
+  let { openFence, boundary, lineStart, titleAwaitingContent, table } = resumed
+    ? previous
+    : EMPTY_SCAN;
   let searchFrom = resumed ? previous.text.length : 0;
   if (resumed && text.charCodeAt(searchFrom - 1) === 13 && text.charCodeAt(searchFrom) === 10) {
     if (boundary === lineStart) boundary++;
@@ -120,6 +129,7 @@ function advanceScan(previous: AssistantTextScan, text: string): AssistantTextSc
     }
     const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
     const listFenceMatch = openFence === null && !fenceMatch ? matchListItemFence(line) : null;
+    if (fenceMatch || listFenceMatch) table = "none";
     if (fenceMatch) {
       const prefix = fenceMatch[1]!;
       const indent = leadingIndent(prefix);
@@ -136,6 +146,8 @@ function advanceScan(previous: AssistantTextScan, text: string): AssistantTextSc
         // CommonMark: a closing fence carries no info string.
         openFence = null;
         boundary = newline + 1;
+      } else {
+        boundary = newline + 1;
       }
     } else if (listFenceMatch) {
       openFence = {
@@ -144,11 +156,20 @@ function advanceScan(previous: AssistantTextScan, text: string): AssistantTextSc
         minIndent: listFenceMatch.indent,
       };
       titleAwaitingContent = false;
-    } else if (openFence === null && BLANK_LINE_PATTERN.test(line) && lineStart > 0) {
+    } else if (openFence !== null) {
+      boundary = newline + 1;
+    } else if (BLANK_LINE_PATTERN.test(line) && lineStart > 0) {
+      table = "none";
       if (!titleAwaitingContent) {
         boundary = newline + 1;
       }
-    } else if (openFence === null) {
+    } else if (table === "body" && line.includes("|") && !TABLE_INTERRUPT_PATTERN.test(line)) {
+      boundary = newline + 1;
+    } else if (table === "header" && TABLE_DELIMITER_PATTERN.test(line)) {
+      table = "body";
+      titleAwaitingContent = false;
+    } else {
+      table = line.includes("|") && !TABLE_INTERRUPT_PATTERN.test(line) ? "header" : "none";
       if (lineStart > 0 && !titleAwaitingContent && TOP_LEVEL_HEADING_PATTERN.test(line)) {
         boundary = lineStart;
       }
@@ -159,7 +180,7 @@ function advanceScan(previous: AssistantTextScan, text: string): AssistantTextSc
     if (nextLf !== -1 && nextLf < searchFrom) nextLf = text.indexOf("\n", searchFrom);
     if (nextCr !== -1 && nextCr < searchFrom) nextCr = text.indexOf("\r", searchFrom);
   }
-  return { text, lineStart, openFence, boundary, titleAwaitingContent };
+  return { text, lineStart, openFence, boundary, titleAwaitingContent, table };
 }
 
 // The partial line may still change, so its list item start is checked here, not kept in the scan.
@@ -231,9 +252,10 @@ function isBrowserComplete({ text, streaming }: StreamedMessage): boolean {
 }
 
 /**
- * Paragraph mode delivers streamed text at Markdown boundaries, at most every 400ms. A snapshot
- * held back that way is delivered whole once its message has been idle for `idleFlushMs`, so a
- * provider that pauses mid-turn still shows everything it wrote.
+ * Paragraph mode delivers streamed text at Markdown boundaries, including finished code lines and
+ * table rows, at most every 400ms. A snapshot held back that way is delivered whole once its
+ * message has been idle for `idleFlushMs`, so a provider that pauses mid-turn still shows
+ * everything it wrote.
  */
 export function makeAssistantStreamingFilter(
   mode: ResponseStreamingMode,

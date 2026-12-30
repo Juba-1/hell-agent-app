@@ -83,6 +83,44 @@ const paragraphCases: ReadonlyArray<{
     ],
   },
   {
+    name: "a growing code fence's partial line and partial closer",
+    steps: [
+      { at: 0, text: "A\n\n```ts\nx()", shows: "A\n\n" },
+      { at: 500, text: "A\n\n```ts\nx()\ny()", shows: "A\n\n```ts\nx()\n" },
+      { at: 900, text: "A\n\n```ts\nx()\ny()\n``", shows: "A\n\n```ts\nx()\ny()\n" },
+      { idle: 1_699, shows: [] },
+      { idle: 1_700, shows: ["A\n\n```ts\nx()\ny()\n``"] },
+    ],
+  },
+  {
+    name: "a growing table's header and half rows",
+    steps: [
+      { at: 0, text: "| a | b |\n|---|---|\n| 1 |", shows: null },
+      {
+        at: 400,
+        text: "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |",
+        shows: "| a | b |\n|---|---|\n| 1 | 2 |\n",
+      },
+      {
+        at: 800,
+        text: "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n> quote | **open\n",
+        shows: "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n",
+      },
+    ],
+  },
+  {
+    // Cutting here would show raw markers or a truncated link, then change them.
+    name: "a paragraph that grows without a pause",
+    steps: [
+      { at: 0, text: "See **the", shows: null },
+      { at: 500, text: "See **the idle", shows: null },
+      { idle: 800, shows: [] },
+      { at: 1_000, text: "See **the idle** [docs](https://exa", shows: null },
+      { idle: 1_799, shows: [] },
+      { idle: 1_800, shows: ["See **the idle** [docs](https://exa"] },
+    ],
+  },
+  {
     name: "a list's partial last item",
     steps: [
       { at: 0, text: "Steps:\n\n- one\n- tw", shows: "Steps:\n\n- one\n" },
@@ -186,7 +224,7 @@ const paragraphCases: ReadonlyArray<{
   {
     name: "a rewrite that drops an open code fence",
     steps: [
-      { at: 0, text: "Intro\n\n```ts\nx()\n", shows: "Intro\n\n" },
+      { at: 0, text: "Intro\n\n```ts\nx()\n", shows: "Intro\n\n```ts\nx()\n" },
       { at: 400, text: "Retry\n\n- a\n- b", shows: "Retry\n\n- a\n" },
     ],
   },
