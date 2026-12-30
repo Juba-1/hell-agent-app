@@ -1048,12 +1048,13 @@ export const layer = Layer.effect(
             if (Result.isSuccess(reread) && reread.success === null) return;
             const source =
               Result.isSuccess(reread) && reread.success !== null ? reread.success : task;
+            const keepIntervalSlot = keepCadence || !isSameSchedule(task.schedule, source.schedule);
             yield* sql`
               UPDATE scheduled_tasks
               SET last_run_status = 'failed',
                   last_run_error = ${message},
                   thread_id = ${recoveredThread(runCommandIds)},
-                  next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now, keepCadence ? source.nextRunAt : null)},
+                  next_run_at = ${nextRunAfterRun({ ...source, lastRunAt: startedAtIso }, now, keepIntervalSlot ? source.nextRunAt : null)},
                   updated_at = ${iso(now)},
                   run_count = run_count + CASE WHEN EXISTS (
                     SELECT 1 FROM scheduled_task_webhook_pending
@@ -1597,6 +1598,7 @@ export const layer = Layer.effect(
       const startedAt = yield* localNow;
       const startedAtIso = iso(startedAt);
       let persistedWebhook = false;
+      let dispatchedTask = task;
       const run = Effect.gen(function* () {
         // Re-read stale poll snapshots so deleted, paused or postponed tasks cannot fire.
         const found = yield* findTaskWithOutcome(task.id);
@@ -1815,6 +1817,7 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        dispatchedTask = active;
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -2050,7 +2053,7 @@ export const layer = Layer.effect(
           (trigger === "scheduled" || persistedWebhook) && Cause.hasInterruptsOnly(cause)
             ? Effect.void
             : releaseStuckRun(
-                task,
+                dispatchedTask,
                 startedAtIso,
                 errorMessage(cause),
                 trigger === "scheduled",
