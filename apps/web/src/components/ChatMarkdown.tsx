@@ -274,6 +274,7 @@ import {
   nodeToPlainText,
 } from "./chat/MarkdownCodeBlock.logic";
 import { reportMarkdownActionFailure } from "./chat/markdownActionFailure";
+import { isMarkdownCodeBlock } from "../markdown/wordsHast";
 
 const isAssetNotFoundError = Schema.is(AssetWorkspaceAssetNotFoundError);
 
@@ -2307,6 +2308,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       return <pre {...props}>{children}</pre>;
     }
 
+    const rawHtml = !isMarkdownCodeBlock(node);
     const language = extractFenceLanguage(codeBlock.className);
     const fenceTitle = extractFenceTitle(extractPreCodeMeta(node, text));
     const highlightedCode = (
@@ -2333,6 +2335,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     if (/^mermaid$/i.test(language)) {
       return (
         <MarkdownMermaidCodeBlock
+          rawHtml={rawHtml}
           code={codeBlock.code}
           language={language}
           fenceTitle={fenceTitle}
@@ -2352,6 +2355,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     if (previewMarkdownFences && /^(?:markdown|md)$/i.test(language)) {
       return (
         <PreviewableMarkdownFence
+          rawHtml={rawHtml}
           code={codeBlock.code}
           language={language}
           fenceTitle={fenceTitle}
@@ -2363,6 +2367,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     return (
       <MarkdownCodeBlock
+        rawHtml={rawHtml}
         code={codeBlock.code}
         language={language}
         fenceTitle={fenceTitle}
@@ -2382,12 +2387,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
 
 function PreviewableMarkdownFence({
   code,
+  rawHtml,
   language,
   fenceTitle,
   isStreaming,
   children,
 }: {
   code: string;
+  rawHtml: boolean;
   language: string;
   fenceTitle: string | null;
   isStreaming: boolean;
@@ -2404,6 +2411,7 @@ function PreviewableMarkdownFence({
   return (
     <MarkdownCodeBlock
       code={code}
+      rawHtml={rawHtml}
       language={language}
       fenceTitle={fenceTitle}
       theme={resolvedTheme}
