@@ -54,16 +54,32 @@ function decodeHtmlEntities(input: string): string {
   );
 }
 
+const HTML_TAG = /<(?=[a-z!/])[^>]*>/gi;
+const CODE_SPAN_OR_HTML_TAG = /(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|<(?=[a-z!/])[^>]*>/gi;
+
+function replaceHtmlTag(tag: string): string {
+  if (/^<br\s*\/?>$/i.test(tag)) return "\n";
+  if (/^<li\b/i.test(tag)) return "\n- ";
+  const heading = /^<h([1-6])\b/i.exec(tag);
+  if (heading) return `\n${"#".repeat(Number(heading[1]))} `;
+  if (/^<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>$/i.test(tag)) return "\n";
+  if (/^<\/?(?:strong|b)\b/i.test(tag)) return "**";
+  return "";
+}
+
+function stripHtmlOutsideCode(input: string): string {
+  // Backticks are literal text in rendered HTML. GitHub's Markdown notes can still open with a comment.
+  for (const [match, backticks] of input.matchAll(CODE_SPAN_OR_HTML_TAG)) {
+    if (!backticks && !match.startsWith("<!")) return input.replace(HTML_TAG, replaceHtmlTag);
+  }
+  return input.replace(CODE_SPAN_OR_HTML_TAG, (match, backticks: string | undefined) =>
+    backticks ? match : "",
+  );
+}
+
 function stripMarkup(input: string, keepBold = false): string {
   const markdown = decodeHtmlEntities(
-    input
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<li\b[^>]*>/gi, "\n- ")
-      .replace(/<h([1-6])\b[^>]*>/gi, (_, level: string) => `\n${"#".repeat(Number(level))} `)
-      .replace(/<\/(?:p|div|li|h[1-6]|ul|ol|blockquote)>/gi, "\n")
-      .replace(/<\/?(?:strong|b)\b[^>]*>/gi, "**")
-      .replace(/<(?=[a-z!/])[^>]*>/gi, "")
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"),
+    stripHtmlOutsideCode(input).replace(/\[([^\]]+)\]\([^)]+\)/g, "$1"),
   );
   return keepBold ? markdown : markdown.replace(/\*\*([^*]+)\*\*/g, "$1");
 }
