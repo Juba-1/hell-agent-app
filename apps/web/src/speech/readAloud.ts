@@ -14,7 +14,7 @@ import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 
 // Chromium starts loading the voices when they are first asked for, and returns none until then.
 // A computer without voices never reports any, so the wait is bounded.
-async function loadSystemVoices() {
+export async function loadSystemVoices() {
   if (speechSynthesis.getVoices().length > 0) return;
   await new Promise<void>((resolve) => {
     const finish = () => {
