@@ -12,6 +12,13 @@ import type {
   SourceControlRepositoryVisibility,
 } from "@t3tools/contracts/sourceControl";
 
+export interface PullRequestAttachment {
+  readonly path: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly bytes: Uint8Array;
+}
+
 export interface SourceControlLinkSubject {
   readonly title: string;
   readonly body: string | null;
@@ -199,6 +206,11 @@ export class SourceControlProvider extends Context.Service<
       readonly branch: string;
       readonly baseBranch: string;
     }) => Effect.Effect<void>;
+    /** Check the resolved target before publishing a branch with attachments. */
+    readonly supportsChangeRequestAttachments?: (input: {
+      readonly cwd: string;
+      readonly context?: SourceControlProviderContext;
+    }) => Effect.Effect<boolean, SourceControlProviderError>;
     /** True when `createChangeRequest` opens the change request as a draft when asked. */
     readonly createsDraftChangeRequests?: boolean;
     /**
@@ -246,6 +258,7 @@ export class SourceControlProvider extends Context.Service<
       readonly headSelector: string;
       readonly title: string;
       readonly bodyFile: string;
+      readonly attachments?: ReadonlyArray<PullRequestAttachment>;
       /** Honored only by a provider with `createsDraftChangeRequests`. */
       readonly draft?: boolean;
       /** Asked only of a provider with `privateChangeRequestRemote`, which holds the head. */

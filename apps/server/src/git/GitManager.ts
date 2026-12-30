@@ -305,6 +305,7 @@ export class GitManager extends Context.Service<
       readonly projectId: ProjectId;
       readonly title: string;
       readonly body: string;
+      readonly attachments?: ReadonlyArray<SourceControlProvider.PullRequestAttachment> | undefined;
       readonly baseBranch?: string | undefined;
       readonly draft?: boolean | undefined;
       /**
@@ -3239,6 +3240,7 @@ export const make = Effect.gen(function* () {
       readonly headBranch: string;
     }) => Effect.Effect<{ readonly title: string; readonly body: string }, E>,
     expectedBranch?: string,
+    attachments?: ReadonlyArray<SourceControlProvider.PullRequestAttachment>,
   ) {
     // The caller pushed or refreshed the upstream just before this, so the local refs are current.
     const [provider, details] = yield* Effect.all(
@@ -3308,6 +3310,7 @@ export const make = Effect.gen(function* () {
     const hasUnpushedCommits = details.hasUpstream && !pushRemoteRef && details.aheadCount > 0;
     // The host refuses a duplicate only for the same base, and only where it holds the head.
     const hostRefusesDuplicate =
+      attachments === undefined &&
       provider.refusesDuplicateChangeRequests === true &&
       requestedBase !== undefined &&
       !hasUnpushedCommits &&
@@ -3368,6 +3371,7 @@ export const make = Effect.gen(function* () {
           : {}),
         title: generated.title,
         bodyFile,
+        ...(attachments === undefined ? {} : { attachments }),
         ...(draft ? { draft: true } : {}),
       })
       .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
@@ -3720,6 +3724,7 @@ export const make = Effect.gen(function* () {
         input.draft === true,
         () => Effect.succeed({ title: input.title, body: input.body }),
         input.headBranch,
+        input.attachments,
       );
       if (!status.branch || (push === null && !status.hasUpstream)) return yield* opened;
       return yield* opened.pipe(
@@ -3811,6 +3816,20 @@ export const make = Effect.gen(function* () {
       request.headBranch === undefined
         ? request
         : { ...request, cwd: yield* worktreeOfBranch(request.cwd, request.headBranch) };
+    if (input.attachments) {
+      const provider = yield* sourceControlProvider(input.cwd);
+      if (
+        input.private ||
+        !provider.supportsChangeRequestAttachments ||
+        !(yield* provider.supportsChangeRequestAttachments({ cwd: input.cwd }))
+      ) {
+        return yield* new GitManagerError({
+          operation: "createPullRequest",
+          cwd: input.cwd,
+          detail: "Attachments require a GitHub Cloud pull request. Nothing was pushed.",
+        });
+      }
+    }
     const opening =
       input.private === true ? openPrivatePullRequest(input) : pushAndOpenPullRequest(input);
     const opened: GitCreatePullRequestResult = yield* input.pushHooks === undefined
