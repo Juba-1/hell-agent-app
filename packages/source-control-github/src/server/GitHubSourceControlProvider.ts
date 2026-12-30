@@ -24,6 +24,9 @@ import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
+import * as NodePath from "@effect/platform-node/NodePath";
+import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
+import { LOGIN } from "./gitCredential.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
@@ -71,7 +74,7 @@ import {
 } from "@t3tools/source-control-core/shared/definition";
 
 import * as GitHubClient from "../shared/definition.ts";
-import { makeGhProcess } from "./gitHubCliProcess.ts";
+import { makeGhProcess, makeShouldDisableGhBus } from "./gitHubCliProcess.ts";
 import {
   PullRequestByNumber,
   PullRequestNode,
@@ -618,6 +621,8 @@ export const make = Effect.gen(function* () {
   const process = sourceControlHost.process;
   const environment = yield* HostProcess.Environment;
   const git = sourceControlHost.git;
+  const shouldDisableBus = yield* makeShouldDisableGhBus;
+  const invocation = yield* resolveSelfInvocation().pipe(Effect.provide(NodePath.layer));
   const fileSystem = yield* FileSystem.FileSystem;
 
   const gitRead = (cwd: string, args: ReadonlyArray<string>) =>
@@ -730,8 +735,9 @@ export const make = Effect.gen(function* () {
     readonly host?: string | undefined;
     readonly repository?: string | undefined;
     readonly allowReserve: boolean;
+    readonly base?: GitHubRepositoryLocator;
   }) {
-    const base = yield* resolveRepository(input);
+    const base = input.base ?? (yield* resolveRepository(input));
     const locator =
       input.repository === undefined
         ? base
@@ -819,11 +825,13 @@ export const make = Effect.gen(function* () {
       readonly host?: string | undefined;
     }) {
       const parsed = parsePullRequestReference(input.reference);
+      const locator = parsed.kind === "url" ? parsed.locator : yield* resolveRepository(input);
       if (parsed.kind === "branch") {
         // `gh pr view <branch>` prefers an open pull request, then the newest of any state.
         const lookup = (state: PullRequestListState) =>
           listByHead({
             cwd: input.cwd,
+            base: locator,
             headSelector: parsed.headSelector,
             state,
             limit: 1,
@@ -834,9 +842,8 @@ export const make = Effect.gen(function* () {
         const [open] = yield* lookup("open");
         const found = open ?? (yield* lookup("all"))[0];
         if (found === undefined) return yield* notFound("No pull request has this head branch.");
-        return found;
+        return { record: found, locator };
       }
-      const locator = parsed.kind === "url" ? parsed.locator : yield* resolveRepository(input);
       const decodeDetail = "GitHub returned an invalid pull request.";
       const result = yield* asAccountOf(
         locator,
@@ -855,7 +862,7 @@ export const make = Effect.gen(function* () {
       const record = toPullRequestRecord(node);
       if (record === null)
         return yield* failure(decodeDetail, new Error("Malformed pull request."));
-      return record;
+      return { record, locator };
     },
   );
 
@@ -947,9 +954,7 @@ export const make = Effect.gen(function* () {
       readonly force?: boolean;
       readonly context?: SourceControlProvider.SourceControlProviderContext;
     }) {
-      const reference = parsePullRequestReference(input.reference);
-      const pullRequest = yield* readPullRequest(input);
-      const base = reference.kind === "url" ? reference.locator : yield* resolveRepository(input);
+      const { record: pullRequest, locator: base } = yield* readPullRequest(input);
       const baseNameWithOwner = `${base.owner}/${base.name}`.toLowerCase();
       const headNameWithOwner = pullRequest.headRepositoryNameWithOwner ?? null;
       const isCrossRepository =
@@ -1147,8 +1152,86 @@ export const make = Effect.gen(function* () {
     return { title: subject.title, body: subject.body ?? null };
   });
 
+  const lookupChangeRequest = (input: SourceControlProvider.ChangeRequestLookup) =>
+    readPullRequest({ ...input, host: contextHost(input.context) }).pipe(
+      Effect.mapError(providerError("getChangeRequest", input.cwd, { reference: input.reference })),
+    );
+
+  const loginHelper = Effect.fnUntraced(function* (repository: string, push = false) {
+    // An app session can serve API reads, but Git needs the selected personal login.
+    const held = yield* api.credential("github.com", { personal: true, repository }).pipe(
+      Effect.catchTags({
+        GitHubCliMissingError: () => Effect.succeed(null),
+        GitHubCliOutdatedError: () => Effect.succeed(null),
+        GitHubNotSignedInError: ({ account }) =>
+          Effect.succeed({ passedOver: account, namedLogin: undefined, account: undefined }),
+        GitHubHostDisabledError: () => Effect.succeed(null),
+      }),
+      Effect.mapError((cause) => new SourceControlProvider.GitCredentialLookupError({ cause })),
+    );
+    // gh answers a locked keyring like a login it never had. Publishing as whoever is next
+    // would be worse than stopping.
+    const passedOver = held?.passedOver;
+    if (push && passedOver !== undefined)
+      return yield* new SourceControlProvider.GitCredentialLookupError(
+        LOGIN.test(passedOver) ? { account: passedOver } : {},
+      );
+    if (!held?.namedLogin) return null;
+    const account = held.account;
+    if (!account || !LOGIN.test(account))
+      return yield* new SourceControlProvider.GitCredentialLookupError();
+    const bus = (yield* shouldDisableBus()) ? "DBUS_SESSION_BUS_ADDRESS=disabled: " : "";
+    const command = [
+      invocation.command,
+      ...selfInvocationArgs(invocation, ["__github-git-credential", account]),
+    ]
+      .map((value) => `'${value.replaceAll("'", `'"'"'`)}'`)
+      .join(" ");
+    return `!f() { test "$1" = get || return 0; ${bus}ELECTRON_RUN_AS_NODE=1 ${command}; }; f`;
+  });
+
   return SourceControlProvider.SourceControlProvider.of({
     kind: SourceControlProviderKind.make("github"),
+    gitCredentialHelper: Effect.fn("GitHubSourceControlProvider.gitCredentialHelper")(
+      function* (url, push) {
+        const repository = SourceControlProvider.httpsCredentialRepository(url, "github.com");
+        return repository ? yield* loginHelper(repository, push) : null;
+      },
+    ),
+    withChangeRequestCheckout: Effect.fn("GitHubSourceControlProvider.withChangeRequestCheckout")(
+      function* <A, E, R>(
+        input: SourceControlProvider.ChangeRequestLookup,
+        checkout: (request: ChangeRequest) => Effect.Effect<A, E, R>,
+      ) {
+        const { record, locator } = yield* lookupChangeRequest(input);
+        const request = toChangeRequest(record);
+        const parsed = parsePullRequestReference(request.url);
+        if (
+          locator.host !== "github.com" ||
+          parsed.kind !== "url" ||
+          parsed.locator.host !== locator.host
+        )
+          return yield* checkout(request);
+        // GitHub redirects old names and returns the canonical PR URL. Keep the account
+        // that resolved the original name for both aliases and the PR's fork.
+        const base = `${locator.owner}/${locator.name}`.toLowerCase();
+        const canonical = `${parsed.locator.owner}/${parsed.locator.name}`.toLowerCase();
+        const head = request.headRepositoryNameWithOwner?.toLowerCase();
+        return yield* asAccountOf(
+          locator,
+          Effect.provideService(
+            checkout(request),
+            SourceControlProvider.FetchCredentialHelper,
+            (url) => {
+              const repository = SourceControlProvider.httpsCredentialRepository(url, "github.com");
+              return repository === base || repository === canonical || repository === head
+                ? loginHelper(base)
+                : Effect.succeed(null);
+            },
+          ),
+        );
+      },
+    ),
     refineRepositoryIdentity,
     resolveRemoteWebHost: Effect.fn("GitHubSourceControlProvider.resolveRemoteWebHost")(
       ({ context }) => Effect.succeed(gitHubApiHostForRemote(context.remoteUrl)),
@@ -1254,12 +1337,7 @@ export const make = Effect.gen(function* () {
       },
     ),
     getChangeRequest: Effect.fn("GitHubSourceControlProvider.getChangeRequest")(function (input) {
-      return readPullRequest({ ...input, host: contextHost(input.context) }).pipe(
-        Effect.map(toChangeRequest),
-        Effect.mapError(
-          providerError("getChangeRequest", input.cwd, { reference: input.reference }),
-        ),
-      );
+      return lookupChangeRequest(input).pipe(Effect.map(({ record }) => toChangeRequest(record)));
     }),
     createsDraftChangeRequests: true,
     refusesDuplicateChangeRequests: true,
