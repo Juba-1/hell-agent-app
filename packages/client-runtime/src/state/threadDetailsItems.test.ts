@@ -2,11 +2,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   moveThreadDetailsBlock,
+  resolveThreadDetailsCardRuns,
   resolveThreadDetailsOrder,
   resolveThreadDetailsVisibility,
   setThreadDetailsItem,
+  THREAD_DETAILS_GROUPS,
   THREAD_DETAILS_ITEMS,
-} from "./threadDetailsItems";
+} from "./threadDetailsItems.ts";
 
 describe("thread details items", () => {
   it.each([
@@ -91,5 +93,31 @@ describe("thread details items", () => {
       "workspace",
       "environment",
     ]);
+  });
+
+  it("keeps saved cross-group order as consecutive card runs", () => {
+    expect(
+      resolveThreadDetailsCardRuns(["branch", "environment", "workspace", "git", "servers"]),
+    ).toEqual([
+      { groupId: "versionControl", blockIds: ["branch"] },
+      { groupId: "workspace", blockIds: ["environment", "workspace"] },
+      { groupId: "versionControl", blockIds: ["git"] },
+      { groupId: "activity", blockIds: ["servers"] },
+    ]);
+    const defaultOrder = resolveThreadDetailsOrder({ threadDetailsOrder: [] });
+    expect(resolveThreadDetailsCardRuns(defaultOrder).map((run) => run.groupId)).toEqual([
+      "workspace",
+      "versionControl",
+      "activity",
+      "relationships",
+      "activity",
+      "usage",
+    ]);
+  });
+
+  it("groups every item exactly once", () => {
+    const grouped = THREAD_DETAILS_GROUPS.flatMap((group) => group.itemIds);
+    expect(new Set(grouped).size).toBe(THREAD_DETAILS_ITEMS.length);
+    expect([...grouped].sort()).toEqual(THREAD_DETAILS_ITEMS.map((item) => item.id).sort());
   });
 });
