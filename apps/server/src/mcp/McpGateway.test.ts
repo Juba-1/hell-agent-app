@@ -69,7 +69,7 @@ const mockUpstream = Effect.acquireRelease(
         readonly heldClosed: Promise<void>;
         /** Resolves when a stalled call reached the upstream. */
         readonly stallArrived: Promise<void>;
-        readonly releaseHeld: () => void;
+        readonly releaseHeld: (last?: string) => void;
         readonly close: () => void;
       }>((resolve) => {
         const hits: Array<UpstreamHit> = [];
@@ -201,7 +201,7 @@ const mockUpstream = Effect.acquireRelease(
             refused,
             heldClosed,
             stallArrived,
-            releaseHeld: () => held?.end(),
+            releaseHeld: (last) => held?.end(last),
             close: () => {
               held?.destroy();
               server.close();
@@ -723,7 +723,7 @@ it.live("refuses every request it can't tie to the routed session and current se
   }).pipe(Effect.scoped),
 );
 
-it.live("ends open streams when the credential is revoked or settings change", () =>
+it.live("ends open streams when the credential is revoked or settings drop the server", () =>
   Effect.gen(function* () {
     const { route, services, gateway, servers } = yield* setup;
     yield* route();
@@ -749,6 +749,38 @@ it.live("ends open streams when the credential is revoked or settings change", (
     yield* gateway.serverChanged("logs");
     assert.isFalse(yield* relay!.active);
     assert.isTrue((yield* Effect.promise(() => kept.reader.read())).done);
+  }).pipe(Effect.scoped),
+);
+
+it.live("a save ends a running call only when it reconfigures that call's server", () =>
+  Effect.gen(function* () {
+    const { route, services, gateway, upstream, logs } = yield* setup;
+    yield* route();
+    // The session was routed with the variable's value, "core".
+    const configuredWith = (value: string) => {
+      if (logs.transport.type !== "http") throw new Error("logs is an HTTP server");
+      const headers = [{ name: "X-Team", value, sensitive: false }];
+      return { ...logs, transport: { ...logs.transport, headers } };
+    };
+    const save = (value: string) =>
+      gateway
+        .policyChanged({
+          ...DEFAULT_SERVER_SETTINGS,
+          mcpServers: { logs: { enabled: true, transport: configuredWith(value).transport } },
+        })
+        .pipe(Effect.provide(services));
+    const { handler } = yield* handlerFor(services, { servers: [configuredWith("${TEAM_A}")] });
+    yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
+
+    const kept = yield* openHeldStream(handler);
+    yield* save("${TEAM_A}");
+    upstream.releaseHeld("data: released\n\n");
+    const rest = yield* Effect.promise(() => kept.reader.read());
+    assert.include(new TextDecoder().decode(rest.value), "released");
+
+    const renamed = yield* openHeldStream(handler);
+    yield* save("${TEAM_B}");
+    assert.isTrue((yield* Effect.promise(() => renamed.reader.read())).done);
   }).pipe(Effect.scoped),
 );
 
