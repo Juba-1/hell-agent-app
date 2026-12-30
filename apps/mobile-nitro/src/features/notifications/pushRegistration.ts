@@ -358,11 +358,7 @@ async function reconcileAgentActivityAndLiveActivities(): Promise<void> {
         const { aggregate } = snapshot;
         const props = {
           text: agentActivityText(Math.max(aggregate.activeCount, aggregate.activities.length), m),
-          title: aggregate.title,
-          subtitle: aggregate.subtitle,
-          activeCount: aggregate.activeCount,
-          updatedAt: aggregate.updatedAt,
-          activities: aggregate.activities,
+          ...aggregate,
         };
         const startedId = await platform
           .startAgentLiveActivity(
