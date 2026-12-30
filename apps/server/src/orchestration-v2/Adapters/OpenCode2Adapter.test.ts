@@ -1926,26 +1926,22 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
               ],
         );
         yield* thread.startTurn("hi");
-        yield* harness.awaitEventOf(
-          "subagent.updated",
-          (e) => e.subagent.title === "Again" && e.subagent.status === "completed",
-        );
         if (state === "running") {
+          // A call that joins the running child is that child's one row, not a second one.
           yield* harness.awaitEventOf(
             "subagent.updated",
             (e) => e.subagent.title === "Sleep" && e.subagent.status === "completed",
           );
           assert.deepEqual(
-            Object.fromEntries(
-              harness.subagents().map((s) => [s.title, { status: s.status, result: s.result }]),
-            ),
-            {
-              Sleep: { status: "completed", result: "CHILD_OK" },
-              Again: { status: "completed", result: "CHILD_OK" },
-            },
+            harness.subagents().map((s) => [s.title, s.status, s.result]),
+            [["Sleep", "completed", "CHILD_OK"]],
           );
           return;
         }
+        yield* harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.title === "Again" && e.subagent.status === "completed",
+        );
         const all = harness.events();
         const secondIdx = all.findIndex(
           (e) =>
@@ -1964,6 +1960,159 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         assert.deepInclude(
           harness.subagents().find((s) => s.title === "Again"),
           { status: "completed", result: "SECOND_OK" },
+        );
+      }),
+  );
+
+  it.effect("shows a steer to a running subagent as one row and a message in its thread", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openResumed([
+        ...launchedAndRunning,
+        ...callAgain(),
+        ev("session.inbox.enqueued", {
+          inboxID: "msg_steer",
+          sessionID: CHILD,
+          item: { type: "user", payload: { text: "STEER_TEXT", files: [] }, delivery: "steer" },
+        }),
+        ev("session.inbox.delivered", { sessionID: CHILD, inboxID: "msg_steer" }),
+        execOk(),
+        execOk(CHILD),
+        subagentReport("msg_report", "CHILD_OK"),
+      ]);
+      yield* thread.startTurn("hi");
+      yield* harness.awaitEventOf(
+        "subagent.updated",
+        (e) => e.subagent.title === "Sleep" && e.subagent.status === "completed",
+      );
+      assert.deepEqual(
+        harness.subagents().map((s) => [s.title, s.status, s.result]),
+        [["Sleep", "completed", "CHILD_OK"]],
+      );
+      const children = harness
+        .eventsOf("app_thread.created")
+        .filter((e) => e.appThread.lineage.relationshipToParent === "subagent");
+      assert.lengthOf(children, 1);
+      assert.notInclude(children[0]!.appThread.title, "Again");
+      const steerMessages = harness
+        .eventsOf("message.updated")
+        .filter((e) => e.message.role === "user" && e.message.text === "STEER_TEXT");
+      const { id: childId, lineage } = children[0]!.appThread;
+      assert.deepEqual(
+        steerMessages.map((e) => [
+          e.message.threadId,
+          e.message.createdBy,
+          e.message.senderThreadId,
+        ]),
+        [[childId, "agent", lineage.parentThreadId ?? undefined]],
+      );
+    }),
+  );
+
+  it.effect("shows a child steer whose delivery was lost while the connection was down", () =>
+    Effect.gen(function* () {
+      const inbox = (inboxID: string, text: string) =>
+        ev("session.inbox.enqueued", {
+          inboxID,
+          sessionID: CHILD,
+          item: { type: "user", payload: { text, files: [] }, delivery: "steer" },
+        });
+      const history = (sessionID: string, data: ReadonlyArray<unknown>) =>
+        req("message.list", { sessionID, order: "desc", limit: "50" }, { data, cursor: {} });
+      const { harness, thread } = yield* openResumed([
+        ...bgLaunch(CHILD),
+        returnedRunning(),
+        inbox("msg_child_prompt", "go"),
+        execStart(CHILD),
+        ...callAgain(),
+        inbox("msg_steer", "STEER_TEXT"),
+        { type: "runtime_exit", status: "success" },
+        out("event.subscribe"),
+        ...activeSeq({ [SESSION]: { type: "running" }, [CHILD]: { type: "running" } }),
+        ...history(CHILD, [
+          userMsg("msg_steer", "STEER_TEXT", 2),
+          userMsg("msg_child_prompt", "go"),
+        ]),
+        ...history(SESSION, [userMsg(PROMPT_ID, "hi")]),
+        ...openRequests(),
+        ...openRequests([], [], CHILD),
+        execOk(CHILD),
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      const steers = harness
+        .eventsOf("message.updated")
+        .filter((e) => e.message.text === "STEER_TEXT");
+      assert.lengthOf(steers, 1);
+      assert.notEqual(steers[0]!.message.threadId, threadId);
+    }),
+  );
+
+  it.effect.each([
+    { when: "before", steer: callAgain().slice(0, 2) },
+    { when: "after", steer: callAgain().slice(0, -1) },
+  ])("shows a steer that fails $when reaching the child without stopping it", ({ steer }) =>
+    Effect.gen(function* () {
+      const t = toolOf(SESSION, "call-again");
+      const { harness, thread } = yield* openResumed([
+        ...launchedAndRunning,
+        ...steer,
+        ev(
+          "session.tool.failed",
+          { ...t, error: { type: "unknown", message: "Unable" }, executed: false },
+          undefined,
+          2,
+        ),
+        execOk(CHILD),
+        execOk(),
+        subagentReport("msg_report", "CHILD_OK"),
+      ]);
+      yield* thread.startTurn("hi");
+      yield* harness.awaitEventOf(
+        "subagent.updated",
+        (e) => e.subagent.title === "Sleep" && e.subagent.status === "completed",
+      );
+      assert.deepEqual(
+        Object.fromEntries(harness.subagents().map((s) => [s.title, [s.status, s.result]])),
+        { Sleep: ["completed", "CHILD_OK"], Again: ["failed", "Unable"] },
+      );
+      // The child stays the launcher's, or clients would show it as failed.
+      assert.isNull(harness.subagents().find((s) => s.title === "Again")?.childThreadId);
+      assert.deepEqual(
+        harness
+          .eventsOf("provider_turn.updated")
+          .filter((e) => e.providerTurn.nativeTurnRef?.nativeId === `${CHILD}:turn:1`)
+          .map((e) => e.providerTurn.status)
+          .filter((s) => s !== "running"),
+        ["completed"],
+      );
+    }),
+  );
+
+  it.effect(
+    "gives a call a row of its own when the child starts a new run before it attaches",
+    () =>
+      Effect.gen(function* () {
+        const [started, called, ...attached] = callAgain();
+        const { harness, thread } = yield* openResumed([
+          ...launchedAndRunning,
+          started!,
+          called!,
+          execOk(CHILD),
+          execStart(CHILD),
+          ...attached,
+          execOk(CHILD),
+          execOk(),
+          subagentReport("msg_report_1", "FIRST_OK"),
+          subagentReport("msg_report_2", "SECOND_OK"),
+        ]);
+        yield* thread.startTurn("hi");
+        yield* harness.awaitEventOf(
+          "subagent.updated",
+          (e) => e.subagent.title === "Again" && e.subagent.status === "completed",
+        );
+        assert.deepEqual(
+          Object.fromEntries(harness.subagents().map((s) => [s.title, [s.status, s.result]])),
+          { Sleep: ["completed", "FIRST_OK"], Again: ["completed", "SECOND_OK"] },
         );
       }),
   );
@@ -4159,7 +4308,9 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     Effect.gen(function* () {
       const { harness, thread } = yield* openResumed([
         ...launchedAndRunning,
+        execOk(CHILD),
         ...callAgain(),
+        execStart(CHILD),
         execOk(CHILD),
         execOk(),
       ]);
@@ -4204,10 +4355,16 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
 
   it.effect("republishes a running child's reasoning node for the call that takes it over", () =>
     Effect.gen(function* () {
+      const [started, called, ...attached] = callAgain();
       const { harness, thread } = yield* openResumed([
         ...launchedAndRunning,
+        started!,
+        called!,
+        // The call belongs to the child's next run, so it does not join the launching call's row.
+        execOk(CHILD),
+        execStart(CHILD),
         reasoningEv("delta", 0, { delta: "One" }, CHILD),
-        ...callAgain(),
+        ...attached,
         reasoningEv("delta", 0, { delta: " two" }, CHILD),
         reasoningEv("ended", 0, { text: "One two" }, CHILD),
         execOk(CHILD),

@@ -262,6 +262,8 @@ interface SubagentCall {
   /** That turn's last text once it ended, which OpenCode sends as the run's report. */
   answer: string | undefined;
   child: ThreadState | undefined;
+  /** The call that launched the running child this one steers; that call owns the row. */
+  joined: SubagentCall | undefined;
   status: OrchestrationV2Subagent["status"];
   result: string | null;
   completedAt: DateTime.Utc | null;
@@ -1574,6 +1576,26 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         driver,
         nativeItemId: inboxId,
       });
+      if (state.subagent !== undefined) {
+        // In a subagent thread an outside prompt is the parent agent steering it.
+        const artifacts = makeSubagentConversationArtifacts({
+          messageId,
+          senderThreadId: state.subagent.call.turn.input.threadId,
+          turnItemId: base.id,
+          threadId: turn.input.threadId,
+          rootNodeId: base.nodeId,
+          providerThreadId: base.providerThreadId,
+          providerTurnId: base.providerTurnId,
+          nativeItemRef: base.nativeItemRef,
+          role: "user",
+          text,
+          ordinal: base.ordinal,
+          now,
+        });
+        yield* emit({ type: "message.updated", driver, message: artifacts.message });
+        yield* emit({ type: "turn_item.updated", driver, turnItem: artifacts.turnItem });
+        return;
+      }
       yield* emit({
         type: "message.updated",
         driver,
@@ -2096,6 +2118,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     });
 
     const emitSubagent = Effect.fnUntraced(function* (call: SubagentCall) {
+      if (call.joined !== undefined) return;
       const updatedAt = yield* DateTime.now;
       const { turn, state } = call;
       const nodeId = idAllocator.derive.nodeFromProviderItem({
@@ -2189,7 +2212,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const roster: Array<
         import("@t3tools/contracts/orchestrationV2").OrchestrationV2PendingBackgroundTask
       > = runningCalls(state)
-        .filter((call) => call.background)
+        .filter((call) => call.background && call.joined === undefined)
         .map((call) => ({
           taskId: call.nativeId,
           kind: "subagent" as const,
@@ -2684,6 +2707,29 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const attachChild = Effect.fnUntraced(function* (call: SubagentCall, childId: string) {
       if (call.child !== undefined) return;
+      const launcher = call.joined;
+      if (launcher !== undefined) {
+        const running = threads.get(childId);
+        if (
+          running?.active !== undefined &&
+          running.subagent?.call === launcher &&
+          running.subagent.turns === launcher.run &&
+          isOrchestrationV2WorkActive(launcher.status)
+        ) {
+          // The launching call keeps the row and thread title; this call only shares its run.
+          call.child = running;
+          call.run = launcher.run;
+          yield* writeRules(running, rootOf(call.state).policy).pipe(
+            Effect.timeout(REQUEST_REPLY_TIMEOUT),
+            Effect.ignore({ log: true }),
+          );
+          // The child can still have the instructions of the turn that launched it.
+          yield* writeSubagentInstructions(childId, rootOf(call.state));
+          return;
+        }
+        // The launcher's run ended before this call reached the child, so the call owns its own run.
+        call.joined = undefined;
+      }
       const info = announced.get(childId);
       announced.delete(childId);
       const now = yield* DateTime.now;
@@ -2799,7 +2845,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       call.completedAt = yield* DateTime.now;
       if (result !== undefined) call.result = result;
       call.state.calls.delete(call.nativeId);
-      const child = call.child;
+      // A joined call only shares the run; the launching call owns the child's cleanup.
+      const child = call.joined === undefined ? call.child : undefined;
+      // A failed redirect shows its own error; the launcher's row keeps the run.
+      if (status === "failed" && call.joined !== undefined) {
+        // Clients show a child as its latest row, so this one must not point at it.
+        call.joined = undefined;
+        call.child = undefined;
+      }
       if (child !== undefined) {
         for (const nested of Array.from(child.calls.values())) {
           if (nested.background) continue;
@@ -3691,13 +3744,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         run: undefined,
         answer: undefined,
         child: undefined,
+        joined: undefined,
         status: "running",
         result: null,
         completedAt: null,
       };
       turn.usedSubagents = true;
       state.calls.set(nativeId, call);
-      yield* emitSubagent(call);
     });
 
     const onTurnEvent = Effect.fnUntraced(function* (
@@ -3744,6 +3797,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             call.agent = stringField(input, "agent");
             call.model = stringField(input, "model") ?? call.model;
             call.background = input["background"] === true;
+            // The input names the child only now, so a call steering a running one must not get a row.
+            const target = threads.get(stringField(input, "sessionID") ?? "");
+            const launcher = target?.active !== undefined ? target.subagent?.call : undefined;
+            if (launcher !== undefined && isOrchestrationV2WorkActive(launcher.status)) {
+              call.joined = launcher;
+            }
             return yield* emitSubagent(call);
           }
           const tool = turn.tools.get(event.data.id);
@@ -4731,10 +4790,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (
         event.type === "session.inbox.enqueued" &&
         event.data.item.type === "user" &&
-        (state.active === undefined || (held && state.subagent === undefined))
+        (state.active === undefined || state.subagent !== undefined || held)
       ) {
         const text = event.data.item.payload.text;
-        if (state.subagent !== undefined) state.subagent.prompt ??= text;
+        if (state.subagent !== undefined) {
+          if (state.active === undefined) state.subagent.prompt ??= text;
+          // A steer to a running child shows once delivered into its turn.
+          else if (!isOwnPrompt(event.data.inboxID)) {
+            state.externalPrompts.set(event.data.inboxID, { text, leads: false });
+          }
+        }
         // T3's own prompts can be admitted after a failed submit ended their turn.
         else if (!isOwnPrompt(event.data.inboxID)) {
           state.externalPrompts.set(event.data.inboxID, {
@@ -4869,6 +4934,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (state.active !== turn) break;
             if (message === lastShown) answered = false;
             if (message.type === "user") {
+              const external = state.externalPrompts.get(message.id);
+              if (external !== undefined) {
+                state.externalPrompts.delete(message.id);
+                yield* emitExternalPrompt(state, turn, message.id, external.text);
+              }
               yield* settleSteer(state, turn, message.id, true, !answered);
               continue;
             }
