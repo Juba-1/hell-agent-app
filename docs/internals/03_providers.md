@@ -74,7 +74,10 @@ and permission claims match what the protocol can enforce.
   commands of that thread's session instead. Share only an agent proven to keep the sessions of one
   process apart: MCP headers, working directory, cancel, and `session/close` ending the session's
   background work. `agy` keeps the MCP commands it starts until it exits, so a thread that needs one
-  gets its own process.
+  gets its own process. It also ties an MCP server's name to the first configuration it sees,
+  credential included, until it exits. T3's server therefore gets an unpredictable name per process
+  and configuration, and only the names a thread's own runtime registered identify T3's tools and
+  approvals. Never match a pattern of names.
 - **Updates run only through a provably owning installer.** Prove ownership from the resolved
   executable path (or use a self-updater that checks its own install); leave ambiguous, pinned, or
   read-only installs (such as Nix) manual-only.
