@@ -1480,7 +1480,8 @@ function bareFilePath(source: string): string | null {
     !POSIX_FILE_ROOT_PREFIXES.some((prefix) => path.startsWith(prefix))
   )
     return null;
-  // Prose ends a path at whitespace, so `/Users/me/Library/Application Support/...` must not link.
+  // Unquoted prose ends a path at whitespace, so `/Users/me/Library/Application Support/...` must
+  // not link.
   const filePath = position ? path.slice(0, -position.length) : path;
   const basename = filePath.slice(nameStart(filePath, drive));
   if (
@@ -1536,6 +1537,19 @@ function bareFilePathBeforeDash(source: string): string | null {
   return path;
 }
 
+const QUOTED_TEXT = new RegExp(
+  `"[^"\\n]+"|'[^'\\n]+'|[${TYPOGRAPHIC_QUOTES}][^${TYPOGRAPHIC_QUOTES}\\n]+[${TYPOGRAPHIC_QUOTES}]`,
+  "uy",
+);
+
+// Quotes show where a path with spaces ends, as in Windows' "Copy as path".
+function quotedSpacedFilePath(text: string, start: number): string | null {
+  if (start === 0) return null;
+  QUOTED_TEXT.lastIndex = start - 1;
+  const path = bareFilePath(QUOTED_TEXT.exec(text)?.[0].slice(1, -1) ?? "");
+  return path?.includes(" ") && isSpacedAbsoluteFilePath(path) ? path : null;
+}
+
 export interface AbsoluteFilePathMatch {
   readonly index: number;
   /** The path or `file:///` URL as written. */
@@ -1559,11 +1573,15 @@ export function absoluteFilePathMatches(
   }
   const paths: AbsoluteFilePathMatch[] = [];
   const pattern = windowsDrivePaths === false ? BARE_ABSOLUTE_PATH : BARE_ABSOLUTE_OR_DRIVE_PATH;
+  let end = 0;
   for (const match of text.matchAll(pattern)) {
+    const index = match.index + match[1]!.length;
+    if (index < end) continue;
     const candidate = match[2]!;
     const cut = scriptPunctuationAfterAscii(candidate);
     const source = cut > 0 ? throughFullWidthGroups(candidate, cut) : candidate;
     const path =
+      (text[index + candidate.length] === " " ? quotedSpacedFilePath(text, index) : null) ??
       bareFilePathBeforeDash(source) ??
       (cut > 0 && source.length > cut ? bareFilePathBeforeDash(candidate.slice(0, cut)) : null);
     // Drop a glob only here: cutting `/tmp/a.md—*.log` at its dash would link another file.
@@ -1574,11 +1592,12 @@ export function absoluteFilePathMatches(
       isUrl ? (parseMarkdownFileLink(path)?.path ?? path) : path,
     );
     if (isDrivePath && windowsDrivePaths === false) continue;
+    end = index + path.length;
     paths.push({
-      index: match.index + match[1]!.length,
+      index,
       path,
       // Only a URL holds escapes: `%20` in a plain path is part of the file's name.
-      href: isUrl ? path : path.replaceAll("%", "%25"),
+      href: isUrl ? path : path.replaceAll("%", "%25").replaceAll(" ", "%20"),
       isDrivePath,
     });
   }
