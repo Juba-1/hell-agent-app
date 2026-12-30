@@ -16,6 +16,7 @@ import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
   createEnvironmentThreadStateAtoms,
+  createThreadActiveAgentCountAtom,
   startIdleThreadPageSaver,
   createOlderSettledThreadAtoms,
   createProjectHasThreadsAtom,
@@ -277,6 +278,11 @@ export const environmentProjects = createEnvironmentProjectAtoms({
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
+});
+export const threadActiveAgentCountAtom = createThreadActiveAgentCountAtom({
+  subagentsSourceAtom: environmentThreadDetails.subagentsSourceAtom,
+  descendantSubagentsAtom: environmentThreadShells.descendantSubagentsAtom,
+  familyAtom: threadFamilies.familyAtom,
 });
 
 const NO_PROJECT = Atom.make<EnvironmentProject | null>(null);
