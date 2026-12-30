@@ -77,6 +77,7 @@ export function ModelSettingRow(props: {
         openModelPickerForDraft({
           environmentId: shown.environment.environmentId,
           projectId: shown.projectId,
+          cwd: null,
           selection,
           textGeneration,
           noModel: {
