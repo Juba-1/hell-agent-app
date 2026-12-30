@@ -51,6 +51,10 @@ import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { shouldRecedeThreadListRow } from "@t3tools/client-runtime/state/thread-status";
 import { requestThreadMessageJump } from "@t3tools/client-runtime/thread-message-jump";
+import {
+  pullRequestWaitReason,
+  type PullRequestWaitReason,
+} from "@t3tools/client-runtime/thread-pull-requests";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import {
   isDefaultSidebarRowLayout,
@@ -546,6 +550,24 @@ const DONE_STATUS: StatusEntry = {
   color: (theme) => theme.done,
 };
 
+const PULL_REQUEST_WAIT_STATUS: Record<PullRequestWaitReason, StatusEntry> = {
+  checks: {
+    label: msg({ context: "thread status: waits for CI checks" })`Awaiting CI`,
+    icon: "checklist",
+    color: (theme) => theme.muted,
+  },
+  reviews: {
+    label: msg({ context: "thread status: waits for someone else to review" })`Awaiting review`,
+    icon: "text.bubble",
+    color: (theme) => theme.muted,
+  },
+  any: {
+    label: msg({ context: "thread status: waits for any pull request news" })`Watching PR`,
+    icon: "eye",
+    color: (theme) => theme.muted,
+  },
+};
+
 const preloadedTones = new WeakSet<ThreadRowTone>();
 
 /** Draws every symbol a row can show in `tone` once, before a row needs one inside its bind. */
@@ -554,7 +576,12 @@ function preloadRowIcons(theme: Theme, tone: ThreadRowTone) {
   preloadedTones.add(tone);
   const attention = tone.status ?? theme.warningForeground;
   preloadIcons([
-    ...[...Object.values(STATUS_BY_STATUS), GOAL_STATUS, DONE_STATUS].map((entry) => ({
+    ...[
+      ...Object.values(STATUS_BY_STATUS),
+      ...Object.values(PULL_REQUEST_WAIT_STATUS),
+      GOAL_STATUS,
+      DONE_STATUS,
+    ].map((entry) => ({
       name: entry.icon,
       size: 13,
       color: tone.status ?? entry.color(theme),
@@ -578,7 +605,7 @@ function preloadRowIcons(theme: Theme, tone: ThreadRowTone) {
 }
 
 type StatusThread = Parameters<typeof resolveThreadListRowStatus>[0] &
-  Pick<EnvironmentThreadShell, "goal" | "runtime" | "titleRegeneration">;
+  Pick<EnvironmentThreadShell, "goal" | "pullRequests" | "runtime" | "titleRegeneration">;
 
 /** What a card shows of its thread's state; the list row and the Thread rows preview share it. */
 function threadCardStatus(
@@ -590,6 +617,7 @@ function threadCardStatus(
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
   const showsWoke = status === "ready" && wokeAt !== null;
   const busy = status === "preparing" || status === "working" || status === "waiting";
+  const pullRequestWait = status === "waiting" ? pullRequestWaitReason(thread) : null;
   const recede = shouldRecedeThreadListRow({
     status,
     isUnread,
@@ -603,8 +631,10 @@ function threadCardStatus(
     entry:
       status === "working" && thread.goal?.status === "active"
         ? GOAL_STATUS
-        : // A completion read from rows that are still checking in can be old news.
-          (STATUS_BY_STATUS[status] ?? (isUnread && !syncing ? DONE_STATUS : undefined)),
+        : pullRequestWait !== null
+          ? PULL_REQUEST_WAIT_STATUS[pullRequestWait]
+          : // A completion read from rows that are still checking in can be old news.
+            (STATUS_BY_STATUS[status] ?? (isUnread && !syncing ? DONE_STATUS : undefined)),
     /** When the timer after the label started, or null for no timer. */
     timerStartedAt: !busy
       ? null
