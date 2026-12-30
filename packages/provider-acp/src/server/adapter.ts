@@ -477,7 +477,7 @@ interface AcpPromptOutcomeFailure {
 
 type AcpPromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
-  options?: { readonly retired?: boolean },
+  options?: { readonly retired?: boolean; readonly receivedOutput?: boolean },
 ) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
 
 export interface AcpApprovalPresentation {
@@ -861,6 +861,11 @@ export interface AcpAdapterFlavor {
    * agent request, tool or subagent is open, and replaces the agent before the next turn.
    */
   readonly promptInactivityTimeout?: Duration.Input;
+  /**
+   * Recycles the live ACP runtime before starting a new turn once its uptime reaches this age,
+   * provided the agent can resume sessions and no background work or wake traffic is pending.
+   */
+  readonly maxRuntimeAgeBeforeTurn?: Duration.Input;
   /**
    * After `usage_update` closes a reply while `session/prompt` stays silent, verify the native
    * outcome once this grace elapses and complete and recycle the runtime if the turn finished.
@@ -2180,6 +2185,8 @@ interface ActiveAcpTurn {
   openingInstructions: AcpDeliveredInstructions | undefined;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
+  /** Whether the current prompt received any model/tool/plan output update. */
+  promptReceivedOutput: boolean;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
@@ -4098,6 +4105,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           flavor.promptInactivityTimeout === undefined
             ? undefined
             : Duration.toMillis(flavor.promptInactivityTimeout);
+        const maxRuntimeAgeBeforeTurnMillis =
+          flavor.maxRuntimeAgeBeforeTurn === undefined
+            ? undefined
+            : Duration.toMillis(flavor.maxRuntimeAgeBeforeTurn);
         const unsettledReplyVerifyGraceMillis =
           flavor.unsettledReplyVerifyGrace === undefined
             ? undefined
@@ -8594,14 +8605,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           // The activeSessionId yield may let idle/prompt settlement finalize this context.
           if (context.finalized) return;
-          if (
-            update.sessionUpdate !== "tool_call_update" &&
-            update.sessionUpdate !== "plan" &&
-            update.sessionUpdate !== "plan_update" &&
-            update.sessionUpdate !== "plan_removed" &&
-            acpRootSessionUpdateIngestsOutput(notification)
-          ) {
-            yield* emitProviderRetry(context, "completed");
+          if (acpRootSessionUpdateIngestsOutput(notification)) {
+            context.promptReceivedOutput = true;
+            if (
+              update.sessionUpdate !== "tool_call_update" &&
+              update.sessionUpdate !== "plan" &&
+              update.sessionUpdate !== "plan_update" &&
+              update.sessionUpdate !== "plan_removed"
+            ) {
+              yield* emitProviderRetry(context, "completed");
+            }
           }
           yield* applySteerBoundaryUpdate(context, notification);
           if (
@@ -12509,7 +12522,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     result.stopReason === "error" ||
                     result.stopReason === "cancelled"
                       ? undefined
-                      : yield* settle.checkPromptOutcome(result);
+                      : yield* settle.checkPromptOutcome(result, {
+                          receivedOutput: context.promptReceivedOutput,
+                        });
                   const hiddenFailure =
                     outcome === "completed" ||
                     (outcome?.blankReply === true &&
@@ -12750,6 +12765,91 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
             latestRuntimePolicy = turnInput.runtimePolicy;
+            if (
+              maxRuntimeAgeBeforeTurnMillis !== undefined &&
+              (canLoadSession || canResumeSession) &&
+              !(yield* Ref.get(runtimeRestartRequired)) &&
+              !acpIsProviderContinuationMessage(turnInput.message)
+            ) {
+              if (
+                (yield* Clock.currentTimeMillis) - runtimeStartedAt >=
+                maxRuntimeAgeBeforeTurnMillis
+              ) {
+                const probeSessionId = yield* Ref.get(activeSessionId);
+                const hasPendingReply =
+                  probeSessionId !== null && flavor.hasPendingReply !== undefined
+                    ? yield* flavor.hasPendingReply(
+                        probeSessionId,
+                        turnPromptSentAt.get(probeSessionId),
+                      )
+                    : false;
+                const delegatedTaskWillWake =
+                  !hasPendingReply && turnInput.delegatedTaskWillWake !== undefined
+                    ? yield* turnInput.delegatedTaskWillWake
+                    : false;
+                if (!hasPendingReply && !delegatedTaskWillWake) {
+                  yield* runtimeCallbackPermit.withPermit(
+                    continuationPermit.withPermit(
+                      Effect.gen(function* () {
+                        if (
+                          (yield* Ref.get(runtimeRestartRequired)) ||
+                          (yield* Clock.currentTimeMillis) - runtimeStartedAt <
+                            maxRuntimeAgeBeforeTurnMillis
+                        ) {
+                          return;
+                        }
+                        const currentSessionId = yield* Ref.get(activeSessionId);
+                        const hasIdleOutlivingSubagents = [...idleOutlivingSubagents.values()].some(
+                          (entries) => entries.size > 0,
+                        );
+                        const hasActiveDetachedUnawaitedTools = [
+                          ...(yield* Ref.get(detachedUnawaitedTools)),
+                        ].some(([toolCallId, turn]) => {
+                          const tool = turn.tools.get(toolCallId);
+                          const status = tool === undefined ? "completed" : toolStatus(tool.status);
+                          return status === "pending" || status === "running";
+                        });
+                        const carryover = yield* Ref.get(carryoverSubagents);
+                        const hasActiveCarryoverSubagents =
+                          carryover !== null &&
+                          carryover.subagents.some(
+                            (subagent) =>
+                              !acpSubagentStatusIsTerminal(subagent.task.status) ||
+                              !subagent.terminalStatusProjected,
+                          );
+                        const hasActiveAgentWorkState =
+                          followsAgentWorkState &&
+                          (agentWork?.state === "running" ||
+                            agentWork?.state === "requires_action" ||
+                            (currentSessionId !== null && hasWorkingDescendant(currentSessionId)));
+                        const isIdleInMemory =
+                          !(yield* Ref.get(continuationRequested)) &&
+                          (yield* Ref.get(wakeBuffer)).length === 0 &&
+                          agentRequests.size === 0 &&
+                          openAgentRequests.size === 0 &&
+                          (yield* Ref.get(nativeResponseAcknowledgements)).size === 0 &&
+                          trailingTranscriptDrains.size === 0 &&
+                          !hasActiveAgentWorkState &&
+                          !hasActiveDetachedUnawaitedTools &&
+                          !hasActiveCarryoverSubagents &&
+                          !hasIdleOutlivingSubagents;
+                        if (!isIdleInMemory) {
+                          return;
+                        }
+                        // Fence off callbacks from the retiring runtime before leaving the permit
+                        // so no late root wake can be buffered ahead of teardown.
+                        yield* Effect.uninterruptible(
+                          Effect.andThen(
+                            advanceRuntimeCallbackGeneration,
+                            Ref.set(runtimeRestartRequired, true),
+                          ),
+                        );
+                      }),
+                    ),
+                  );
+                }
+              }
+            }
             let requestedSessionId: string;
             if (turnInput.providerThread.nativeThreadRef === null) {
               const prewarmedId = yield* claimPrewarmedSession(turnInput.threadId);
@@ -13026,6 +13126,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               promptSequence: 0,
               openingInstructions: promptParts?.sentInstructions,
               outcomeResumed: false,
+              promptReceivedOutput: false,
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
@@ -13440,6 +13541,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   const wasPromptSettled = context.promptSettled;
                   context.promptSettled = false;
                   context.promptSettledStatus = null;
+                  context.promptReceivedOutput = false;
                   context.backgroundFinalizeGeneration += 1;
                   yield* cancelUnsettledReplyVerification(context);
                   context.promptSentAt = yield* Clock.currentTimeMillis;

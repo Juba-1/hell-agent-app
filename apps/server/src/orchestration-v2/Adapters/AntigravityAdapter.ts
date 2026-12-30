@@ -6,6 +6,7 @@ import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -154,6 +155,8 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Recycles long-lived ACP runtimes before a new turn (used for ADC's 60m token cliff). */
+  readonly maxRuntimeAgeBeforeTurn?: Duration.Input;
 }
 
 /**
@@ -530,6 +533,9 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
+    ...(options.maxRuntimeAgeBeforeTurn === undefined
+      ? {}
+      : { maxRuntimeAgeBeforeTurn: options.maxRuntimeAgeBeforeTurn }),
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
       ? {}

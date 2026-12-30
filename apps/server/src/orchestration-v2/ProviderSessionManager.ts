@@ -3389,7 +3389,16 @@ export const layerWithOptions = (
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
                 Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  runtime.startTurn({
+                    ...input,
+                    agentFeedback,
+                    delegatedTaskWillWake: readDelegatedTaskWait(input.threadId).pipe(
+                      Effect.map(({ waiting }) => waiting),
+                      Effect.orElseSucceed(() => false),
+                    ),
+                  }),
+                ),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
