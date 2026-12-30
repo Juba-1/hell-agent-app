@@ -83,7 +83,11 @@ function fakeJira(
           body: body._tag === "Uint8Array" ? JSON.parse(new TextDecoder().decode(body.body)) : null,
         };
         requests.push(seen);
-        const answer = answers[`${seen.method} ${seen.path}`];
+        const answer =
+          answers[`${seen.method} ${seen.url}${seen.path}`] ??
+          answers[`${seen.method} ${seen.path}`] ??
+          // A site that takes the token always answers this.
+          (seen.path === "/rest/api/3/myself" ? () => JULIUS : undefined);
         const answered = answer?.(seen);
         const response =
           answered instanceof Response
@@ -446,4 +450,93 @@ describe("JiraIssueTracker", () => {
         });
       }),
   );
+
+  describe("with a scoped API token", () => {
+    const scoped: IssueTrackerCredential = {
+      token: "tok_scoped",
+      fields: { site: "acme", email: "julius@acme.test" },
+    };
+    const site = "https://acme.atlassian.net";
+    const gateway = "https://api.atlassian.com/ex/jira/12345678-abcd-1234-abcd-123456789abc";
+    // The site refuses the token on `myself` but answers lists as it would an anonymous visitor.
+    const answers = {
+      [`GET ${site}/rest/api/3/myself`]: () => new Response(null, { status: 401 }),
+      [`GET ${site}/rest/api/3/project/search`]: () => ({ values: [] }),
+      [`POST ${site}/rest/api/3/search/jql`]: () => ({ issues: [] }),
+      [`GET ${site}/_edge/tenant_info`]: () => ({
+        cloudId: "12345678-abcd-1234-abcd-123456789abc",
+      }),
+      [`GET ${gateway}/rest/api/3/myself`]: () => JULIUS,
+      [`GET ${gateway}/rest/api/3/project/search`]: () => ({
+        values: [{ key: "ENG", name: "Engineering" }],
+      }),
+      [`POST ${gateway}/rest/api/3/search/jql`]: () => ({ issues: [issue("ENG-2")] }),
+    };
+
+    it.effect("reads through the Atlassian gateway instead of the site's empty answers", () =>
+      Effect.gen(function* () {
+        const { tracker, requests } = fakeJira(answers, scoped);
+        const api = yield* tracker;
+        const page = yield* api.listIssues(listInput);
+        // Links stay on the site.
+        expect(page.items.map((item) => item.url)).toEqual([`${site}/browse/ENG-2`]);
+        expect((yield* api.probeCredential(scoped)).scopes).toEqual([
+          { key: "ENG", name: "Engineering" },
+        ]);
+        // The route is looked up once, and the public tenant lookup carries no credential.
+        const lookups = requests.filter((seen) => seen.path === "/_edge/tenant_info");
+        expect(lookups.map((seen) => seen.authorization)).toEqual([undefined]);
+      }),
+    );
+
+    it.effect("reports why no route takes the token, and asks again after an outage", () =>
+      Effect.gen(function* () {
+        const refused = Effect.fnUntraced(function* (
+          changed: Record<string, (seen: Seen) => unknown>,
+        ) {
+          const { tracker, requests } = fakeJira({ ...answers, ...changed }, scoped);
+          const error = yield* (yield* tracker).listIssues(listInput).pipe(Effect.flip);
+          return { reason: error.reason, detail: error.detail, requests };
+        });
+
+        const revoked = yield* refused({
+          [`GET ${gateway}/rest/api/3/myself`]: () => new Response(null, { status: 401 }),
+        });
+        expect(revoked.reason).toBe("unauthenticated");
+
+        const missingScope = yield* refused({
+          [`GET ${gateway}/rest/api/3/myself`]: () =>
+            Response.json(
+              { code: 401, message: "Unauthorized; scope does not match" },
+              { status: 401 },
+            ),
+        });
+        expect(missingScope).toMatchObject({
+          reason: "failed",
+          detail: "Unauthorized; scope does not match",
+        });
+
+        // A tenant that is no plain id must not shape the URL the credential is sent to.
+        const badTenant = yield* refused({
+          [`GET ${site}/_edge/tenant_info`]: () => ({ cloudId: "../evil" }),
+        });
+        expect(badTenant.reason).toBe("unauthenticated");
+        expect(badTenant.requests.map((seen) => seen.url)).toEqual([site, site]);
+
+        let lookups = 0;
+        const flaky = yield* fakeJira(
+          {
+            ...answers,
+            [`GET ${site}/_edge/tenant_info`]: () =>
+              ++lookups === 1
+                ? new Response(null, { status: 503 })
+                : answers[`GET ${site}/_edge/tenant_info`]!(),
+          },
+          scoped,
+        ).tracker;
+        expect((yield* flaky.listIssues(listInput).pipe(Effect.flip)).reason).toBe("failed");
+        expect((yield* flaky.listIssues(listInput)).items).toHaveLength(1);
+      }),
+    );
+  });
 });
