@@ -50,6 +50,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
+import type { CachedThreadSnapshot } from "../platform/orchestrationCache.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -177,8 +178,13 @@ function snapshotToPersist(
   projection: OrchestrationV2ThreadProjection,
   history: ThreadHistoryMeta,
   acceptsBoundedSnapshots: boolean,
-): OrchestrationV2ThreadDetailSnapshot {
-  const cursor = { snapshotSequence, ...(eventLogId === undefined ? {} : { eventLogId }) };
+  missedTurnItemTypes?: ReadonlyArray<string>,
+): CachedThreadSnapshot {
+  const cursor = {
+    snapshotSequence,
+    ...(eventLogId === undefined ? {} : { eventLogId }),
+    ...(missedTurnItemTypes === undefined ? {} : { missedTurnItemTypes }),
+  };
   // A complete bounded snapshot still proves paging support. Retain that evidence
   // so a thread that grows while closed can resume with a bounded fallback.
   if (
@@ -242,6 +248,7 @@ interface ThreadResumeSnapshot {
   readonly sequence: number;
   readonly eventLogId?: string | undefined;
   readonly persisted: boolean;
+  readonly missedTurnItemTypes?: ReadonlyArray<string> | undefined;
   readonly acceptsBoundedSnapshots?: boolean;
 }
 
@@ -446,11 +453,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                 threadId,
                 ...safeErrorLogAttributes(error),
               }),
-              Effect.as(Option.none<OrchestrationV2ThreadDetailSnapshot>()),
+              Effect.as(Option.none<CachedThreadSnapshot>()),
             ),
           ),
         )
-      : Option.none<OrchestrationV2ThreadDetailSnapshot>();
+      : Option.none<CachedThreadSnapshot>();
   // Old bounded caches can omit a pending question's card; replay alone cannot restore it.
   const cached = Option.filter(
     loaded,
@@ -482,11 +489,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const lastSequence = yield* SubscriptionRef.make(initialSequence);
   // Read and written with `lastSequence`: the server checks the two together on a resume.
   let eventLogId = retained ? retained.eventLogId : Option.getOrUndefined(cached)?.eventLogId;
+  // Set until the server has checked for them or a snapshot replaces the copy.
+  let missedTurnItemTypes = (retained ?? Option.getOrUndefined(cached))?.missedTurnItemTypes;
   let committed: ThreadResumeSnapshot = {
     state: initialState,
     sequence: initialSequence,
     eventLogId,
     persisted: retained?.persisted ?? Option.isSome(cached),
+    missedTurnItemTypes,
     acceptsBoundedSnapshots: canLoadHistory,
   };
   if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
@@ -513,6 +523,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       state: current,
       sequence,
       eventLogId,
+      missedTurnItemTypes,
       acceptsBoundedSnapshots: yield* Ref.get(acceptsBoundedSocketSnapshots),
       persisted:
         committed.persisted &&
@@ -523,17 +534,17 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       resumeCache.snapshot = (yield* isEnvironmentRegistered) ? committed : undefined;
     }
   });
-  const persistence = yield* Queue.sliding<OrchestrationV2ThreadDetailSnapshot>(1);
+  const persistence = yield* Queue.sliding<CachedThreadSnapshot>(1);
   let queuedSnapshot = Option.getOrUndefined(cached);
   let savedSnapshot = queuedSnapshot;
-  const queuePersist = (snapshot: OrchestrationV2ThreadDetailSnapshot) =>
+  const queuePersist = (snapshot: CachedThreadSnapshot) =>
     Effect.suspend(() => {
       queuedSnapshot = snapshot;
       return Queue.offer(persistence, snapshot);
     });
 
   const persist = Effect.fn("EnvironmentThreadState.persist")(function* (
-    snapshot: OrchestrationV2ThreadDetailSnapshot,
+    snapshot: CachedThreadSnapshot,
   ) {
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
     if (!(yield* isEnvironmentRegistered)) return;
@@ -600,6 +611,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                   projection,
                   current.history,
                   committed.acceptsBoundedSnapshots === true,
+                  committed.missedTurnItemTypes,
                 ),
               )
             : // The consumer may still be waiting out its delay; an expanded thread queues
@@ -668,6 +680,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     },
   ) {
     const replacesHistory = options?.history !== undefined || options?.resetHistory === true;
+    if (replacesHistory) missedTurnItemTypes = undefined;
     const waiting = yield* Ref.get(awaitingCompletion);
     const sequence = yield* SubscriptionRef.get(lastSequence);
     // Atomic with concurrent history meta updates: never get-then-set the whole
@@ -710,6 +723,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           thread,
           next.history,
           yield* Ref.get(acceptsBoundedSocketSnapshots),
+          missedTurnItemTypes,
         ),
       );
     }
@@ -1148,6 +1162,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           result.projection,
           result.history,
           yield* Ref.get(acceptsBoundedSocketSnapshots),
+          missedTurnItemTypes,
         ),
       );
     }
@@ -1215,6 +1230,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             completes = true;
             // Set before the held items apply, so a save of them carries the id they came with.
             eventLogId = item.eventLogId ?? eventLogId;
+            if (item.missedTurnItemTypesChecked) missedTurnItemTypes = undefined;
           }
         }
         if (catchUp.length === 0) return;
@@ -1930,6 +1946,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               threadId,
               ...(canResume ? { afterSequence: sequence } : {}),
               ...(canResume && eventLogId !== undefined ? { eventLogId } : {}),
+              ...(canResume && missedTurnItemTypes !== undefined ? { missedTurnItemTypes } : {}),
               requestCompletionMarker: true as const,
               ...(acceptBoundedSnapshot
                 ? {

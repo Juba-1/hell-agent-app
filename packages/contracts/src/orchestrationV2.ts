@@ -4949,6 +4949,11 @@ export const OrchestrationV2SubscribeThreadInput = Schema.Struct({
   acceptPrunedOffWindowMessages: Schema.optionalKey(Schema.Boolean),
   /** The client draws history gaps, so a bounded snapshot may carry `historyGapCursor`. */
   acceptHistoryGap: Schema.optionalKey(Schema.Boolean),
+  /**
+   * With `afterSequence`: turn item types the client skipped if it was sent any before that
+   * cursor. A thread that holds one answers with a snapshot, because replay never resends it.
+   */
+  missedTurnItemTypes: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type OrchestrationV2SubscribeThreadInput = typeof OrchestrationV2SubscribeThreadInput.Type;
 
@@ -5107,6 +5112,8 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
     Schema.Struct({
       kind: Schema.Literal("synchronized"),
       eventLogId: EventLogId,
+      /** The server looked for the client's `missedTurnItemTypes`. Absent from older servers. */
+      missedTurnItemTypesChecked: Schema.optionalKey(Schema.Literal(true)),
     }),
     Schema.Struct({
       kind: Schema.Literal("snapshot"),
