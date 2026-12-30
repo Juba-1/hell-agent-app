@@ -51,6 +51,7 @@ import { CommentComposer, LabelPills, ListMessage, TextButton } from "../forge/F
 import { ReactionPills } from "../forge/ReactionPills.tsx";
 import { closedAgo, openedAgo } from "@t3tools/client-runtime/relative-time";
 import { pullRequestStatus, toneColor } from "../pull-requests/pullRequestPresentation.ts";
+import { CardGroup, CardRow } from "../pull-requests/PullRequestUI.tsx";
 import {
   type IssueParams,
   issueIdentity,
@@ -59,6 +60,7 @@ import {
   useIssueAccess,
   useIssueConnected,
 } from "./issueAccess.ts";
+import { useIssueAgent } from "./issueAgent.ts";
 import { issueStatus, issueTimeline } from "./issuePresentation.ts";
 import { WorkflowRunsAbout } from "../workflows/WorkflowRunsAbout.tsx";
 import { useBottomInset } from "../../ui/bottomInsets.ts";
@@ -73,6 +75,7 @@ type Rows = {
     readonly busy: boolean;
   };
   error: { readonly message: string };
+  agent: { readonly detail: IssueDetail };
   loading: Record<string, never>;
   description: { readonly detail: IssueDetail; readonly canReact: boolean };
   linkedPullRequests: { readonly detail: IssueDetail };
@@ -281,6 +284,25 @@ function ErrorRow(props: Rows["error"]) {
     <Text fontSize={14} color={theme.danger} numberOfLines={0} layout={{ paddingBottom: 20 }}>
       {props.message}
     </Text>
+  );
+}
+
+function IssueAgentRow(props: Rows["agent"]) {
+  const m = useMessages();
+  const { params } = useIssueContext();
+  const agent = useIssueAgent(params, props.detail);
+  if (!agent.canAsk && agent.threads.length === 0) return null;
+  return (
+    <View layout={{ paddingBottom: 20 }}>
+      <CardGroup>
+        <CardRow
+          title={agent.hasActiveThread ? m(msg("Continue thread")) : m(msg("Work on issue"))}
+          icon="bubble.left.and.text.bubble.right"
+          {...(agent.disabled ? { detail: m(msg("Loading linked threads…")) } : {})}
+          onPress={() => void agent.choose()}
+        />
+      </CardGroup>
+    </View>
   );
 }
 
@@ -683,6 +705,7 @@ const renderers: ListRenderers<Rows> = {
     <Identity detail={item.data.detail} access={item.data.access} busy={item.data.busy} />
   ),
   error: ({ item }) => <ErrorRow message={item.data.message} />,
+  agent: ({ item }) => <IssueAgentRow detail={item.data.detail} />,
   loading: () => <IssueSkeleton />,
   description: ({ item }) => (
     <Description detail={item.data.detail} canReact={item.data.canReact} />
@@ -728,6 +751,7 @@ function IssueDetailsInspectorPane(props: {
         />
         <ScrollPage gap={16} paddingTop={12} paddingBottom={24} paddingHorizontal={16}>
           <Identity detail={detail} access={props.access} busy={props.busy} />
+          <IssueAgentRow detail={detail} />
           {detail.linkedPullRequests.length > 0 ? <LinkedPullRequests detail={detail} /> : null}
           <LinkedThreads detail={detail} />
         </ScrollPage>
@@ -756,6 +780,7 @@ function IssueRoute(props: { readonly params: IssueParams }) {
   const detail = AsyncResult.getOrElse(detailResult, () => null);
   const detailError = detailResult._tag === "Failure" ? formatQueryError(detailResult.cause) : null;
   const access = useIssueAccess(params, detail);
+  const agent = useIssueAgent(params, detail);
   const [pager] = useState(() => createIssueCommentPager(detailAtom));
   const { comments, nextCursor, loadingOlder, canLoadOlder } = useAtomValue(pager.view);
   const [busy, setBusy] = useState<"comment" | "state" | null>(null);
@@ -828,6 +853,7 @@ function IssueRoute(props: { readonly params: IssueParams }) {
       ...(shownError === null
         ? []
         : [{ type: "error" as const, key: "error", data: { message: shownError } }]),
+      { type: "agent", key: "agent", data: { detail } },
       { type: "description", key: "description", data: { detail, canReact } },
       ...(detail.linkedPullRequests.length > 0
         ? [{ type: "linkedPullRequests" as const, key: "linked-prs", data: { detail } }]
@@ -919,6 +945,16 @@ function IssueRoute(props: { readonly params: IssueParams }) {
 
   const url = detail?.url ?? params.url;
   const menuItems: MenuItem[] = [
+    ...(detail !== null && agent.canAsk
+      ? [
+          {
+            id: "new-thread",
+            title: m(msg("Start a new thread")),
+            icon: "plus",
+            onPress: () => agent.start("new"),
+          },
+        ]
+      : []),
     ...(access?.edit
       ? [
           {
