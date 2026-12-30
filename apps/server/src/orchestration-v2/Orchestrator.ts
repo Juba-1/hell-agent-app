@@ -18487,6 +18487,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerThreadId: providerThread.id,
             checkpointId: targetCheckpoint.id,
             scopeId: targetScope.id,
+            progress: "requested",
           },
         } satisfies PendingOrchestrationEffectV2,
       ]);
