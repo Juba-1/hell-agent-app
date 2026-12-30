@@ -302,6 +302,7 @@ interface ChatMarkdownProps {
       })
     | undefined;
   threadRef?: ScopedThreadRef | undefined;
+  draft?: boolean | undefined;
   pullRequestPanelRef?: ScopedThreadRef | undefined;
   projectId?: ProjectId | undefined;
   environmentId?: EnvironmentId | undefined;
@@ -767,6 +768,7 @@ function useChatMarkdownState(
     cwd,
     agentDirectories,
     threadRef,
+    draft = false,
     pullRequestPanelRef,
     projectId,
     environmentId: explicitEnvironmentId,
@@ -1104,6 +1106,7 @@ function useChatMarkdownState(
       threadRef,
       filePath: path,
       workspaceRoot: cwd,
+      draft,
       httpBaseUrl: preparedConnection.httpBaseUrl,
       createAssetUrl,
       openPreview,

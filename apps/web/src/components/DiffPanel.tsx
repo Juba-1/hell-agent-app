@@ -8,6 +8,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { workspaceAssetResource } from "@t3tools/client-runtime/workspace-asset-resource";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { RunId } from "@t3tools/contracts/baseSchemas";
 import { CHECKPOINT_DIFF_TRUNCATED_MARKER } from "@t3tools/contracts/checkpointDiff";
@@ -64,7 +65,6 @@ import { sanitizeNewRefName } from "@t3tools/shared/git";
 import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { ChatMarkdownAssetImage } from "./chat/ChatMarkdownMedia";
-import { workspaceAssetResource } from "./files/filePreviewMode";
 import { useHideTestFiles } from "./diffs/useHideTestFiles";
 import { useRenderedAppearance } from "../hooks/useTheme";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -1242,8 +1242,7 @@ export default function DiffPanel({
     if (!panelThreadRef || !activeCwd || absolutePath === null) return null;
     const resource = workspaceAssetResource({
       kind: "workspace-file",
-      threadRef: panelThreadRef,
-      draft: threadRef === null,
+      threadId: threadRef === null ? null : panelThreadRef.threadId,
       workspaceRoot: activeCwd,
       absolutePath,
     });
