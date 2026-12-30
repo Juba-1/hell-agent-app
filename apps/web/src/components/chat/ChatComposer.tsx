@@ -568,6 +568,7 @@ export interface ChatComposerProps {
   sideChatAvailable?: boolean;
   sideChatDisabledReason?: string | null;
   onForkLatest?: ForkLatest | undefined;
+  onSettleThread?: ForkLatest | undefined;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   onFreshSession?: (() => void) | undefined;
   environmentUnavailable: {
@@ -1607,6 +1608,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sideChatAvailable: props.sideChatAvailable === true,
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
     forkAvailable: props.onForkLatest !== undefined,
+    settleAvailable: props.onSettleThread !== undefined,
     secretAvailable: canStorePastedSecrets && !requiresSelections,
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
@@ -2771,7 +2773,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
-      if (item.command === "clear" || item.command === "fork") {
+      if (item.command === "clear" || item.command === "fork" || item.command === "settle") {
         const clearCommand = () => {
           if (
             !composerMountedRef.current ||
@@ -2779,8 +2781,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             promptRef.current !== snapshot.value
           )
             return false;
-          // Sending /fork refuses a draft with attachments or context; the menu matches it.
-          if (item.command === "fork") {
+          // Sending /fork or /settle refuses a draft with attachments or context; the menu matches it.
+          if (item.command !== "clear") {
             const draft = getComposerDraft(composerDraftTarget);
             if (
               (draft && composerDraftHasUserContent({ ...draft, prompt: "" })) ||
@@ -2793,6 +2795,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           return applied;
         };
         if (item.command === "fork") void props.onForkLatest?.(clearCommand);
+        else if (item.command === "settle") void props.onSettleThread?.(clearCommand);
         else if (clearCommand()) props.onFreshSession?.();
         return;
       }
