@@ -1,6 +1,6 @@
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
-import { T, Var } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import type { ComponentProps } from "react";
 
 import { cn } from "~/lib/utils";
@@ -118,13 +118,43 @@ export function ThreadDetailsControl({
   return control;
 }
 
+// Languages such as German inflect "more" for the noun it stands for, so the neuter nouns
+// need a message of their own.
+export function ThreadDetailsMoreLabel({
+  count,
+  items,
+}: {
+  count: number;
+  items?: "issues" | "repositories" | undefined;
+}) {
+  const gt = useGT();
+  if (items) {
+    return gt({ context: "issues or repositories" })`${plural(
+      { count },
+      {
+        one: part`Show ${{ count }} more`,
+        other: part`Show ${{ count }} more`,
+      },
+    )}`;
+  }
+  return gt`${plural(
+    { count },
+    {
+      one: part`Show ${{ count }} more`,
+      other: part`Show ${{ count }} more`,
+    },
+  )}`;
+}
+
 export function ThreadDetailsMoreButton({
   expanded,
   remaining,
+  items,
   onToggle,
 }: {
   expanded: boolean;
   remaining: number;
+  items?: "issues";
   onToggle: () => void;
 }) {
   const Icon = expanded ? ChevronUpIcon : ChevronDownIcon;
@@ -138,13 +168,7 @@ export function ThreadDetailsMoreButton({
       className="w-full active:scale-100"
     >
       <Icon aria-hidden className="size-4 shrink-0" />
-      {expanded ? (
-        <T>Show less</T>
-      ) : (
-        <T>
-          Show <Var>{remaining}</Var> more
-        </T>
-      )}
+      {expanded ? <T>Show less</T> : <ThreadDetailsMoreLabel count={remaining} items={items} />}
     </ThreadDetailsControl>
   );
 }
