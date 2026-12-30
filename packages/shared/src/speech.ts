@@ -121,6 +121,9 @@ export const cloudSpeechLanguages = {
     ),
 };
 
+/** Mandarin written in Traditional characters. Models recognize it as "zh". */
+export const TRADITIONAL_CHINESE = "zh-Hant";
+
 /** Resolve the language the model can produce from the requested language. */
 export function effectiveSpeechLanguage(
   model: { readonly languages: readonly string[]; readonly supportsLanguageDetection: boolean },
@@ -128,6 +131,7 @@ export function effectiveSpeechLanguage(
 ): string {
   if (model.languages.length === 1) return model.languages[0]!;
   if (intent !== "auto" && model.languages.includes(intent)) return intent;
+  if (intent === TRADITIONAL_CHINESE) return effectiveSpeechLanguage(model, "zh");
   if (model.supportsLanguageDetection) return "auto";
   return model.languages.find((language) => language === "en") ?? model.languages[0] ?? "auto";
 }
@@ -155,13 +159,14 @@ export function chooseSetupSpeechModel<
     readonly benchmarkTier: SpeechBenchmarkTier | undefined;
   },
 ) {
-  if (input.intent === "auto" && input.preferred.length === 0) {
+  const intent = input.intent === TRADITIONAL_CHINESE ? "zh" : input.intent;
+  if (intent === "auto" && input.preferred.length === 0) {
     const model = models.find(({ id }) => id === input.selectedModelId);
     return model && { model, language: null, recommended: false };
   }
-  for (const language of input.intent === "auto" ? input.preferred : [input.intent]) {
+  for (const language of intent === "auto" ? input.preferred : [intent]) {
     const capable = models.filter((model) => {
-      const effective = effectiveSpeechLanguage(model, input.intent);
+      const effective = effectiveSpeechLanguage(model, intent);
       return effective === language || (effective === "auto" && model.languages.includes(language));
     });
     const recommendedId = recommendSpeechModels(capable, [language], input.benchmarkTier)
