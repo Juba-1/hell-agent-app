@@ -73,10 +73,10 @@ const LONG_RESUME_PROBE_TIMEOUT = "1500 millis";
 // A probe still unanswered this long checks the host with a fresh request. If
 // the host answers while the socket stays silent, the socket is dead.
 const SILENT_SOCKET_CHECK_AFTER = "500 millis";
-// A socket that died while the app was suspended gives no close event, and
-// waiting for its probe to time out costs seconds. A resume whose probe
-// is still unanswered this long connects a replacement beside the socket, and
-// whichever answers first wins. A healthy LAN or tailnet socket answers sooner.
+// A socket that died in the background or with its network gives no close event. A
+// probe unanswered this long connects a replacement beside it, and whichever
+// answers first wins. A healthy LAN or tailnet socket answers sooner. After a long
+// suspension the socket is rarely alive, so nothing waits.
 const RESUME_REPLACEMENT_AFTER = "150 millis";
 // Pooled HTTP connections usually died with the socket, and a request on one
 // stalls until it times out. Before a replacement connects, host checks start
@@ -366,6 +366,11 @@ export class EnvironmentSupervisor extends Context.Service<
     /** Socket that is synchronizing initial config; lets shell sync pipeline on open. */
     readonly openingSession?: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>;
     readonly prepared: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>>;
+    /**
+     * The connection whose socket is still opening. Unlike `prepared`, it also names the one that
+     * replaces a live session whose resume probe is unanswered.
+     */
+    readonly connecting?: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>>;
     readonly connect: Effect.Effect<void>;
     readonly disconnect: Effect.Effect<void>;
     readonly retryNow: Effect.Effect<void>;
@@ -418,6 +423,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // Set while a phone app is closed and no work in it needs this environment.
   let unusedSinceMs: number | null = null;
   let backgroundWorkChanged = false;
+  const restsWhileClosed = Clock.currentTimeMillis.pipe(
+    Effect.map((now) => unusedSinceMs !== null && now - unusedSinceMs >= CONNECTS_AFTER_USE_MS),
+  );
   const { appState } = wakeups;
   if (appState !== undefined) {
     const clock = yield* Clock.Clock;
@@ -465,6 +473,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     Option.none(),
   );
   const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none());
+  const connecting = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none());
   const closed = yield* Deferred.make<void>();
   const activeLease = yield* Ref.make<Option.Option<ConnectedLease>>(Option.none());
   const lastHttpOriginCheck = yield* Ref.make<
@@ -853,6 +862,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       setLease(session, Option.none()),
       setLease(openingSession, Option.none()),
       setLease(prepared, Option.none()),
+      // A running replacement outlives the session it replaces.
+      Effect.suspend(() =>
+        replacement === undefined ? setLease(connecting, Option.none()) : Effect.void,
+      ),
     ],
     { discard: true },
   );
@@ -902,6 +915,24 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   };
 
+  // Readers send a credential to the connection named here. Off the network it was checked on, an
+  // unencrypted address can be another machine's, so it is not named again before the next check.
+  let leftCheckedNetwork = false;
+  const isEncrypted = ({ httpBaseUrl }: PreparedConnection) => httpBaseUrl.startsWith("https:");
+  const leaveNetwork = Effect.suspend(() => {
+    leftCheckedNetwork = true;
+    return SubscriptionRef.update(connecting, Option.filter(isEncrypted));
+  });
+  /** Without a connection, its address is about to be checked. */
+  const nameConnecting = (next?: PreparedConnection) =>
+    Effect.suspend(() => {
+      if (next === undefined) leftCheckedNetwork = false;
+      else if (!leftCheckedNetwork || isEncrypted(next)) {
+        return setLease(connecting, Option.some(next));
+      }
+      return Effect.void;
+    });
+
   const reportProgress = Effect.fnUntraced(function* (
     attempt: number,
     nextGeneration: number,
@@ -910,8 +941,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   ) {
     if ("prepared" in progress) {
       yield* setLease(prepared, Option.some(progress.prepared));
+      yield* nameConnecting(progress.prepared);
       yield* setLease(openingSession, Option.fromUndefinedOr(progress.session));
     } else {
+      yield* nameConnecting();
       yield* setLease(openingSession, Option.none());
     }
     yield* setState(
@@ -1087,6 +1120,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     lease: ConnectedLease,
     setup: EstablishmentProgress,
   ) {
+    yield* nameConnecting();
+    // Any other address can belong to another machine by now, so it is named once checked.
+    if (isEncrypted(lease.prepared)) yield* nameConnecting(lease.prepared);
     yield* Effect.raceAll(
       Array.from({ length: RESUME_HOST_CHECKS }, (_, turn) =>
         Effect.sleep(Duration.times(RESUME_HOST_CHECK_EVERY, turn)).pipe(
@@ -1094,9 +1130,19 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           Effect.filterOrFail((check) => check !== "silent"),
         ),
       ),
-    ).pipe(Effect.ignore, Effect.timeoutOption(RESUME_HOST_CHECK_LIMIT));
+    ).pipe(
+      Effect.andThen(nameConnecting(lease.prepared)),
+      Effect.ignore,
+      Effect.timeoutOption(RESUME_HOST_CHECK_LIMIT),
+    );
     const plan = yield* planFrom(Option.some(connectionRouteId(lease.prepared.target)));
-    return yield* connectBeside(lease, plan.entry, plan.options, setup.record);
+    return yield* connectBeside(lease, plan.entry, plan.options, (progress) =>
+      setup
+        .record(progress)
+        .pipe(
+          Effect.andThen(nameConnecting("prepared" in progress ? progress.prepared : undefined)),
+        ),
+    );
   });
   // Uninterruptible: an interrupt between taking the fiber and closing its
   // scope would leave a connected session that nothing owns.
@@ -1117,6 +1163,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     yield* closeReplacement(losing).pipe(
       Effect.forkScoped({ startImmediately: true, uninterruptible: true }),
     );
+    yield* setLease(connecting, Option.none());
   }).pipe(Effect.uninterruptible);
   const keepOrClearLease = Effect.suspend(() => (replacementReady ? Effect.void : clearLease));
   const dropReplacement = Effect.suspend(() => {
@@ -1125,9 +1172,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     const kept = replacementReady;
     replacement = undefined;
     replacementReady = false;
-    return (running === undefined ? Effect.void : closeReplacement(running)).pipe(
-      Effect.andThen(kept ? clearLease : Effect.void),
-    );
+    return (
+      running === undefined
+        ? Effect.void
+        : closeReplacement(running).pipe(Effect.andThen(setLease(connecting, Option.none())))
+    ).pipe(Effect.andThen(kept ? clearLease : Effect.void));
   }).pipe(Effect.uninterruptible);
 
   /** Connects a better route beside the live session, which ends only once the route works. */
@@ -1269,6 +1318,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
 
   const answersQuickly = (routeKind: ConnectionRouteKind | undefined) =>
     routeKind === "loopback" || routeKind === "lan";
+
+  // A request without a reply is not listed: it more often means a slow request than a dead socket.
+  const mayHaveKilledSocket = (signal: ConnectedLeaseSignal) =>
+    isResume(signal) || (signal._tag === "Wakeup" && signal.reason === "network-changed");
 
   const probeTimeoutFor = (
     next: ConnectedLeaseSignal,
@@ -1446,12 +1499,28 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       });
       yield* armSilentSocketCheck(next);
       let replacementDue: Fiber.Fiber<void> | undefined;
+      let framesWhenArmed = 0;
       const armReplacement = Effect.fnUntraced(function* (signal: ConnectedLeaseSignal) {
-        if (replacement !== undefined || replacementDue !== undefined) return;
-        if (!isResume(signal)) return;
-        replacementDue = yield* Effect.forkChild(Effect.sleep(RESUME_REPLACEMENT_AFTER));
+        if (replacement !== undefined || !mayHaveKilledSocket(signal)) return;
+        // A closed app rests, so a network change there only probes.
+        if (!isResume(signal) && (yield* restsWhileClosed)) return;
+        if (replacementDue !== undefined) {
+          if (!isLongResume(signal)) return;
+          yield* Fiber.interrupt(replacementDue);
+        }
+        framesWhenArmed = yield* lease.session.inboundFrames;
+        replacementDue = yield* Effect.forkChild(
+          Effect.sleep(isLongResume(signal) ? Duration.zero : RESUME_REPLACEMENT_AFTER),
+        );
       });
       yield* armReplacement(next);
+      // Only a resume can deliver frames that queued before the socket died. For any other
+      // signal a new frame leaves the decision to the silent socket check.
+      const deliversSinceArmed = Effect.suspend(() =>
+        resuming || upgradeConnected()
+          ? Effect.succeed(false)
+          : lease.session.inboundFrames.pipe(Effect.map((frames) => frames !== framesWhenArmed)),
+      );
       const stopSilentSocketCheck = Effect.suspend(() =>
         silentSocket ? Fiber.interrupt(silentSocket) : Effect.void,
       );
@@ -1490,6 +1559,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           replacementDue = undefined;
           // A better route connected meanwhile and takes over instead.
           if (replacement !== undefined) continue;
+          if (yield* deliversSinceArmed) continue;
           replacementProgress = new EstablishmentProgress();
           replacement = yield* connectReplacement(lease, replacementProgress).pipe(
             Effect.forkIn(supervisorScope),
@@ -1497,6 +1567,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           continue;
         }
         if (probeEvent._tag === "ReplacementReady") {
+          if (yield* deliversSinceArmed) {
+            yield* cancelLosingReplacement;
+            continue;
+          }
           yield* stopSilentSocketCheck;
           replacementReady = true;
           return true;
@@ -1597,6 +1671,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     // One that already failed decides nothing, so this attempt connects afresh.
     const pendingExit = pending?.pollUnsafe();
     const adopting = pendingExit !== undefined && Exit.isFailure(pendingExit) ? undefined : pending;
+    // Readers ask again only for a connection that was named anew.
+    if (adopting === undefined) yield* setLease(connecting, Option.none());
     if (!seamless) {
       yield* setLease(prepared, Option.none());
       if (adopting !== undefined) {
@@ -1753,6 +1829,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     yield* setLease(prepared, Option.some(connectedLease.prepared));
     yield* setLease(session, Option.some(connectedLease.session));
     yield* setLease(openingSession, Option.none());
+    yield* setLease(connecting, Option.none());
     if (learner !== undefined) {
       yield* learner.subscribe.pipe(Effect.forkScoped);
     }
@@ -1907,11 +1984,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       // last and serves nobody. The return is a wakeup, which connects at once. Retries wait too:
       // nobody can ask for one in a closed app, so they are automatic. A move to a better route
       // goes on, since its live session waits for the replacement.
-      if (
-        replacement === undefined &&
-        unusedSinceMs !== null &&
-        (yield* Clock.currentTimeMillis) - unusedSinceMs >= CONNECTS_AFTER_USE_MS
-      ) {
+      if (replacement === undefined && (yield* restsWhileClosed)) {
         // Only the attempt that would follow now may ignore an offline report.
         replacing = false;
         if (currentIntent.network === "offline") continue;
@@ -2095,7 +2168,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     }).pipe(
       Effect.flatMap((changed) =>
         changed
-          ? (network === "offline" ? Effect.void : forgetSilentRoutes).pipe(
+          ? (network === "offline" ? leaveNetwork : forgetSilentRoutes).pipe(
               Effect.andThen(signal({ _tag: "NetworkChanged", network })),
             )
           : Effect.void,
@@ -2120,7 +2193,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         reason === "application-active-long"
           ? forgetSilentRoutes
           : Effect.void
-        ).pipe(Effect.andThen(signal({ _tag: "Wakeup", reason }))),
+        ).pipe(
+          Effect.andThen(reason === "network-changed" ? leaveNetwork : Effect.void),
+          Effect.andThen(signal({ _tag: "Wakeup", reason })),
+        ),
       ),
     ),
   );
@@ -2203,6 +2279,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     session,
     openingSession,
     prepared,
+    connecting,
     connect,
     disconnect,
     retryNow,

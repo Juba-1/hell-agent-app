@@ -133,6 +133,7 @@ import {
   projectAtomOrNone,
   threadEnvironment,
   threadSendsInFlightAtom,
+  threadSentMessagesAtom,
   threadStateAtom,
   unconfirmedEnvironmentAtom,
   visitThread,
@@ -380,7 +381,7 @@ const sameIds = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
 const NO_EXPANDED_ROWS: ReadonlyArray<string> = [];
 const NO_APPROVALS: ReadonlyArray<never> = [];
 
-/** A new thread's first message as its feed row, until the server lists the real one. */
+/** A local message as its feed row until the server lists it. */
 function pendingMessageEntry(pending: PendingThreadMessage): TimelineRow["entry"] {
   const recordings = pending.attachments.filter((file) => voiceMessageDuration(file) !== null);
   const media: string[] = [];
@@ -411,6 +412,19 @@ function pendingMessageEntry(pending: PendingThreadMessage): TimelineRow["entry"
       sourceThreadId: pending.threadId,
       createdAt: pending.createdAt,
       updatedAt: pending.createdAt,
+    },
+  };
+}
+
+function pendingRow(entry: TimelineRow["entry"]): ListItem<Rows> {
+  return {
+    type: "user-message",
+    key: entry.id,
+    data: {
+      entry,
+      expandedRowIds: NO_EXPANDED_ROWS,
+      showAssistantMeta: false,
+      compactionActive: false,
     },
   };
 }
@@ -1715,6 +1729,14 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     setHeldEntry(listsMessage ? null : outboxEntry);
   }
   const pendingEntry = listsMessage ? null : (outboxEntry ?? heldEntry);
+  const sentMessages = useAtomValue(threadSentMessagesAtom(threadRef));
+  const sentEntries = useMemo(
+    () =>
+      sentMessages
+        .filter(({ messageId }) => !userMessages.some(({ id }) => id === messageId))
+        .map((message) => pendingMessageEntry({ ...threadRef, ...message, attachments: [] })),
+    [sentMessages, threadRef, userMessages],
+  );
   const retryablePreparation = useMemo(
     () =>
       projection !== null &&
@@ -1876,16 +1898,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
       });
     }
     if (pendingEntry !== null && presented.length === 0) {
-      listed.unshift({
-        type: "user-message",
-        key: pendingEntry.id,
-        data: {
-          entry: pendingEntry,
-          expandedRowIds: NO_EXPANDED_ROWS,
-          showAssistantMeta: false,
-          compactionActive: false,
-        },
-      });
+      listed.unshift(pendingRow(pendingEntry));
       if (loadError !== null) {
         listed.splice(1, 0, {
           type: "history",
@@ -1898,6 +1911,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
         });
       }
     }
+    for (const entry of sentEntries) listed.push(pendingRow(entry));
     if (hasMoreHistory || historyError !== null) {
       listed.unshift({
         type: "history",
@@ -2133,6 +2147,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     revealedMessageId,
     rows,
     runlessWorkStartedAt,
+    sentEntries,
     setupTurnStarted,
     syncingMessages,
     theme,
@@ -2262,6 +2277,7 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
     activeWorkStartedAt === null &&
     pendingGuestMessages.length === 0 &&
     pendingEntry === null &&
+    sentEntries.length === 0 &&
     !historyLoading &&
     !hasMoreHistory;
 
