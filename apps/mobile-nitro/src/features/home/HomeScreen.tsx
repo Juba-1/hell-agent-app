@@ -552,9 +552,10 @@ function useThreadListSearchMatches(input: {
 /** Takes the grace-expiry version so a memo keyed on it re-observes when a grace ends. */
 function observeInbox(
   threads: Parameters<typeof threadListInboxReturns.observe>[0],
+  openThreadKey: string | null,
   _expiredGraceVersion: number,
 ) {
-  return threadListInboxReturns.observe(threads);
+  return threadListInboxReturns.observe(threads, openThreadKey);
 }
 
 const tracksInboxReturns = (preferences: Preferences) =>
@@ -584,7 +585,7 @@ function HiddenInboxThreads(props: { readonly searching: boolean }) {
     threadListInboxReturns.getSnapshot,
   );
   useLayoutEffect(() => {
-    observeInbox(withLaunchingThreads(shells, launching), inboxVersion);
+    observeInbox(withLaunchingThreads(shells, launching), null, inboxVersion);
   }, [shells, launching, inboxVersion]);
   return null;
 }
@@ -935,8 +936,8 @@ function ChatsContent() {
   );
   const inboxTracked = tracksInboxReturns(preferences);
   const inbox = useMemo(
-    () => observeInbox(inboxTracked ? threads : null, inboxVersion),
-    [threads, inboxTracked, inboxVersion],
+    () => observeInbox(inboxTracked ? threads : null, selectedThreadKey, inboxVersion),
+    [threads, inboxTracked, selectedThreadKey, inboxVersion],
   );
   const {
     settlementEnvironmentIds,

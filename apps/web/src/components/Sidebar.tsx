@@ -455,6 +455,7 @@ interface SidebarThreadPartitionInput {
   readonly optimisticDrop: SidebarOptimisticDrop | null;
   readonly renamingRow: SidebarRenamingRow | null;
   readonly workingShelfEnabled: boolean;
+  readonly inbox: ReturnType<typeof inboxReturns.observe>;
   /** Boring mode: folders list active threads by the user's latest message. */
   readonly sortActiveBySend: boolean;
   // Snooze wakes and the Working shelf's exit grace depend on the clock, so the
@@ -538,6 +539,17 @@ function routeThreadOnly(
   return routeThread === undefined ? EMPTY_THREADS : [routeThread];
 }
 
+// Apart from the partition, so opening a thread or picking up a row repartitions only when it
+// moves one. The version re-observes when a grace or hold ends.
+function observeInbox(input: {
+  readonly threads: readonly EnvironmentThreadShell[] | null;
+  readonly openThreadKey: string | null;
+  readonly dragging: boolean;
+  readonly version: number;
+}) {
+  return inboxReturns.observe(input.threads, input.openThreadKey, input.dragging);
+}
+
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
@@ -549,6 +561,7 @@ function useSidebarThreads(input: {
   readonly threads: readonly EnvironmentThreadShell[];
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly routeRowThreadKey: string | null;
+  readonly dragging: boolean;
   readonly departingThreadKey: string | null;
   // Set in boring mode: the project groups to fold active threads into, in order.
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
@@ -565,6 +578,7 @@ function useSidebarThreads(input: {
     threads,
     delegatedUnderParent,
     routeRowThreadKey,
+    dragging,
     departingThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
@@ -610,6 +624,12 @@ function useSidebarThreads(input: {
       ? settledTail.count
       : THREAD_LIST_SETTLED_INITIAL_COUNT;
 
+  const inbox = observeInbox({
+    threads: workingShelfEnabled ? threads : null,
+    openThreadKey: routeRowThreadKey,
+    dragging,
+    version: inboxReturnsVersion,
+  });
   const partition = partitionSidebarThreads({
     threads,
     scopedProjectKeys,
@@ -619,6 +639,7 @@ function useSidebarThreads(input: {
     optimisticDrop,
     renamingRow,
     workingShelfEnabled,
+    inbox,
     sortActiveBySend: folderGroups !== null,
     clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
@@ -767,10 +788,10 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     optimisticDrop,
     renamingRow,
     workingShelfEnabled,
+    inbox,
     sortActiveBySend,
   } = input;
   const preciseNow = new Date().toISOString();
-  const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
   // Availability gates dragging only; sorting stays consistent across clients.
   const partition = partitionThreadList({
     threads,
@@ -779,8 +800,8 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     delegatedUnderParent,
     workingShelfEnabled,
     sortActiveBySend,
-    isWorking: inboxObservation.isWorking,
-    inboxReturnAt: inboxObservation.returnedAt,
+    isWorking: inbox.isWorking,
+    inboxReturnAt: inbox.returnedAt,
     sortSettled,
     heldRow: renamingRow,
     overrideThread:
@@ -817,7 +838,10 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
                 ? "pinned"
                 : optimisticDrop.section === "settled"
                   ? "settled"
-                  : workingShelfEnabled && !grouped.group && isThreadWorking(projected)
+                  : workingShelfEnabled &&
+                      !grouped.group &&
+                      inbox.isWorking(thread) &&
+                      isThreadWorking(projected)
                     ? "working"
                     : "active";
             return {
@@ -857,7 +881,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     visibleThreads: partition.visibleThreads,
     searchableThreads: partition.searchableThreads,
     snoozeNow: preciseNow,
-    inboxReturnAt: inboxObservation.returnedAt,
+    inboxReturnAt: inbox.returnedAt,
   };
 }
 
@@ -1537,6 +1561,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threads: listedThreads,
     delegatedUnderParent,
     routeRowThreadKey,
+    dragging: dragState !== null,
     departingThreadKey,
     folderGroups: boringSidebarEnabled
       ? scopedProjectGroups.length === 0
