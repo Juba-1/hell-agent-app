@@ -92,6 +92,7 @@ import {
 import { scrubFeedback } from "@t3tools/shared/telemetryScrub";
 import { EnvironmentToolkit } from "../../apps/server/src/mcp/toolkits/environment/tools.ts";
 import { HtmlToolkit } from "../../apps/server/src/mcp/toolkits/html/tools.ts";
+import { ArtifactsToolkit } from "../../apps/server/src/mcp/toolkits/artifacts/tools.ts";
 import { IssuesToolkit } from "../../apps/server/src/mcp/toolkits/issues/tools.ts";
 import { MessageToolkit } from "../../apps/server/src/mcp/toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
@@ -604,6 +605,7 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   PullRequestsToolkit,
   PreviewToolkit,
   IssuesToolkit,
+  ArtifactsToolkit,
   DeviceToolkit,
   HtmlToolkit,
   MessageToolkit,
@@ -1692,6 +1694,8 @@ export const t3Default = (
     };
   };
   switch (name) {
+    case "remove_thread_artifact":
+      return { wasListed: true };
     case "t3_thread_launch":
       return newThread(input, input.message);
     case "create_threads":
