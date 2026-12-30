@@ -181,7 +181,9 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
         });
         const { activeThread, activeDraftThread } = readThreadContext();
         const visibleGroups = pickableProjectGroups(groups);
-        const hasEnvironmentFilter = excludedEnvironmentIds.size > 0;
+        // Hidden projects narrow the automatic target like the environment filter does.
+        const hasEnvironmentFilter =
+          excludedEnvironmentIds.size > 0 || groups.some((group) => group.hidden);
         const scopedProjectRef = resolveScopedNewThreadProjectRef({
           shiftKey: false,
           scopedProjectGroups:

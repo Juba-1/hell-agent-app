@@ -52,7 +52,7 @@ export interface SidebarProjectSnapshot extends Project {
   remoteEnvironmentLabels: readonly string[];
   pinned: boolean;
   archived: boolean;
-  /** Hidden on this device only. */
+  /** Hidden in the primary environment. */
   hidden?: boolean;
 }
 
@@ -222,8 +222,8 @@ export function buildPhysicalToLogicalProjectKeyMap(input: {
 const NO_HIDDEN_PROJECTS: ReadonlySet<string> = new Set();
 
 /**
- * The `environmentId:projectId` of every project this device hides. Hiding covers the whole
- * group, so a checkout added on another machine later stays hidden too.
+ * The `environmentId:projectId` of every project the primary environment hides. Hiding covers
+ * the whole group, so it holds when checkouts are added or removed later.
  */
 export function resolveHiddenProjectRefs(input: {
   readonly projects: ReadonlyArray<Project>;
@@ -236,8 +236,9 @@ export function resolveHiddenProjectRefs(input: {
     settings: input.settings,
     primaryEnvironmentId: null,
   });
+  // A key is a group's own or one of its checkouts', which still matches after a grouping change.
   const hiddenGroupKeys = new Set(
-    input.hiddenProjectKeys.flatMap((key) => groupKeyByProjectKey.get(key) ?? []),
+    input.hiddenProjectKeys.map((key) => groupKeyByProjectKey.get(key) ?? key),
   );
   return new Set(
     input.projects
@@ -246,6 +247,13 @@ export function resolveHiddenProjectRefs(input: {
       )
       .map((project) => `${project.environmentId}:${project.id}`),
   );
+}
+
+export function projectVisibilityKeys(
+  projectKey: string,
+  members: ReadonlyArray<Pick<SidebarProjectGroupMember, "physicalProjectKey">>,
+): string[] {
+  return [...new Set([projectKey, ...members.map((member) => member.physicalProjectKey)])];
 }
 
 export function buildSidebarProjectSnapshots(

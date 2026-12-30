@@ -6,6 +6,7 @@ import {
   buildSidebarProjectPickerEntries,
   buildSidebarProjectSnapshots,
   filterSidebarProjectScopeKeysByEnvironment,
+  projectVisibilityKeys,
   resolveHiddenProjectRefs,
   resolveSidebarProjectScope,
 } from "./sidebarProjectGrouping";
@@ -76,7 +77,7 @@ describe("environment grouping", () => {
     ).not.toBe(changed);
   });
 
-  it("hides a project's checkouts on every machine, also ones added later", () => {
+  it("keeps a project hidden when its checkouts change", () => {
     const work = makeProject({ repositoryIdentity });
     const personal = makeProject({
       id: ProjectId.make("personal"),
@@ -89,6 +90,16 @@ describe("environment grouping", () => {
       settings: defaultGroupingSettings,
       hiddenProjectKeys: [`${primaryEnvironmentId}:/tmp/shared-repo`],
     });
+    // The checkout it was hidden from is gone; the group's own key still matches.
+    expect(
+      resolveHiddenProjectRefs({
+        projects: [personal, lateCheckout],
+        settings: defaultGroupingSettings,
+        hiddenProjectKeys: projectVisibilityKeys(repositoryIdentity.canonicalKey, [
+          { physicalProjectKey: `${primaryEnvironmentId}:/tmp/shared-repo` },
+        ]),
+      }),
+    ).toEqual(new Set([`${remoteEnvironmentId}:project-1`]));
     const groups = buildSidebarProjectSnapshots({
       projects,
       settings: defaultGroupingSettings,

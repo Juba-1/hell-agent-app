@@ -126,6 +126,7 @@ import {
 import {
   buildSidebarProjectPickerEntries,
   projectGroupsSpanEnvironments,
+  projectVisibilityKeys,
   resolveSidebarProjectScope,
   filterSidebarProjectScopeKeysByEnvironment,
   resolveSidebarProjectScopeKey,
@@ -146,6 +147,7 @@ import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { newThreadOnBranch } from "../hooks/useThreadActionMenu";
 import { useProjectPin } from "../hooks/useProjectGroupUpdate";
 import { useHiddenProjectRefs } from "../hooks/useHiddenProjects";
+import { useProjectVisibility } from "../hooks/useProjectVisibility";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerAdvanceToNextThread } from "../advanceToNextThread";
@@ -1452,16 +1454,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const target = entry?.targetProject ?? group;
     void handleNewThread(readNewThreadProjectRef(scopeProjectRef(target.environmentId, target.id)));
   });
-  const hideProjectOnDevice = useStableCallback((group: SidebarProjectSnapshot) => {
-    clearSelection();
-    useUiStateStore.getState().setProjectsHidden(
-      group.memberProjects.map((member) => member.physicalProjectKey),
-      true,
+  const { canSetProjectVisibility, setProjectVisible } = useProjectVisibility();
+  const canHideProject = (group: SidebarProjectSnapshot) =>
+    !group.isScratch &&
+    primaryEnvironmentId !== null &&
+    canSetProjectVisibility(primaryEnvironmentId);
+  const hideProject = useStableCallback(async (group: SidebarProjectSnapshot) => {
+    if (primaryEnvironmentId === null) return;
+    const saved = await setProjectVisible(
+      primaryEnvironmentId,
+      projectVisibilityKeys(group.projectKey, group.memberProjects),
+      false,
     );
+    if (!saved) return;
+    clearSelection();
     toastManager.add({
       type: "success",
-      title: gt`Project hidden on this device`,
-      description: gt`To show it again, open it in Settings → Projects.`,
+      title: gt`Project hidden in this environment`,
+      description: gt`Change it under Visibility in Settings → Projects.`,
     });
   });
   const handleProjectFolderContextMenu = useStableCallback(
@@ -1485,7 +1495,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       : { id: "pin", label: gt`Pin project`, icon: "pin" },
                   ]
                 : []),
-              { id: "hide", label: gt`Hide on this device`, icon: "eye-off" },
+              ...(canHideProject(group)
+                ? [{ id: "hide", label: gt`Hide in this environment`, icon: "eye-off" }]
+                : []),
               { id: "project-settings", label: gt`Project settings`, icon: "settings" },
             ],
             position,
@@ -1505,7 +1517,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             setProjectGroupPinned(group, clicked.value === "pin");
             return;
           case "hide":
-            hideProjectOnDevice(group);
+            void hideProject(group);
             return;
           case "project-settings":
             openProjectSettings(group);
@@ -3816,7 +3828,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : null;
 
   const viewed = newThreadContext.activeThread ?? newThreadContext.activeDraftThread;
-  const hasEnvironmentFilter = excludedEnvironmentIds.size > 0;
+  // Hidden projects narrow the automatic target like the environment filter does.
+  const hasEnvironmentFilter = excludedEnvironmentIds.size > 0 || hiddenProjectRefs.size > 0;
   const canReuseCurrentProject = shouldCreateNewThreadInCurrentProject(
     hasEnvironmentFilter,
     scopeGroups.length,

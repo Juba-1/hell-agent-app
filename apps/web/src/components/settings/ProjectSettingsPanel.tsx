@@ -43,6 +43,7 @@ import {
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import { ProjectRepositoriesSettings } from "./ProjectRepositoriesSettings";
+import { ProjectVisibilitySettings } from "./ProjectVisibilitySettings";
 import { ProjectWorktreeLayoutSettings } from "./ProjectWorktreeLayoutSettings";
 import {
   defaultProjectIcon,
@@ -52,7 +53,6 @@ import {
 } from "./ProjectSettingsPanel.logic";
 import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
-import { useUiStateStore } from "../../uiStateStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { TooltipPath } from "../ui/tooltip";
 
@@ -294,10 +294,6 @@ function ProjectDetail({
       ? window.desktopBridge?.pickProjectFavicon
       : undefined;
 
-  const setProjectsHidden = useUiStateStore((store) => store.setProjectsHidden);
-  const isHiddenOnDevice = useUiStateStore((store) =>
-    allMembers.some((member) => store.hiddenProjectKeys.includes(member.physicalProjectKey)),
-  );
   const { updateProjectGroup, canOrganizeProjectGroup } = useProjectGroupUpdate();
   const updateAllMembers = (
     input: ProjectGroupUpdate | ((member: SidebarProjectGroupMember) => ProjectGroupUpdate),
@@ -625,23 +621,10 @@ function ProjectDetail({
               />
             </>
           ) : null}
-          <SettingsRow
-            title={gt`Hide on this device`}
-            description={gt`Hides the project and its threads here. Your other devices still show them.`}
-            control={
-              <Switch
-                checked={isHiddenOnDevice}
-                onCheckedChange={(checked) =>
-                  setProjectsHidden(
-                    allMembers.map((member) => member.physicalProjectKey),
-                    Boolean(checked),
-                  )
-                }
-                aria-label={gt`Hide on this device`}
-              />
-            }
-          />
         </SettingsSection>
+        {group.isScratch ? null : (
+          <ProjectVisibilitySettings projectKey={group.projectKey} members={allMembers} />
+        )}
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
         <ProjectRepositoriesSettings members={group.memberProjects} />

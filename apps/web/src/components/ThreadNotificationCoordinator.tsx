@@ -5,6 +5,7 @@ import {
   type PendingSubagentRequest,
   presentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import { hiddenProjectKeysAtom } from "../state/server";
 import { resolveThreadAlertKinds } from "@t3tools/client-runtime/state/thread-alert-kinds";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
@@ -760,8 +761,8 @@ export function startThreadNotifications(
   };
 
   const syncSidebarScope = () => {
-    const { hiddenProjectKeys, sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } =
-      useUiStateStore.getState();
+    const { sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } = useUiStateStore.getState();
+    const hiddenProjectKeys = registry.get(hiddenProjectKeysAtom);
     excludedEnvironmentIds = new Set(sidebarExcludedEnvironmentIds);
     const settings = selectProjectGroupingSettings(getClientSettings());
     const projects = registry.get(environmentProjects.projectsAtom);
@@ -788,7 +789,6 @@ export function startThreadNotifications(
   const unsubscribeSidebarScope = useUiStateStore.subscribe((state, previous) => {
     if (
       state.sidebarProjectScopeKeys !== previous.sidebarProjectScopeKeys ||
-      state.hiddenProjectKeys !== previous.hiddenProjectKeys ||
       state.sidebarExcludedEnvironmentIds !== previous.sidebarExcludedEnvironmentIds
     ) {
       syncSidebarScope();
@@ -797,6 +797,7 @@ export function startThreadNotifications(
   const unsubscribeProjects = [
     registry.subscribe(environmentProjects.projectsAtom, syncSidebarScope),
     registry.subscribe(primaryEnvironmentIdAtom, syncSidebarScope),
+    registry.subscribe(hiddenProjectKeysAtom, syncSidebarScope),
   ];
   const onSettings = () => {
     // A failed read leaves the default mode off. Only saved settings can withdraw retained toasts.

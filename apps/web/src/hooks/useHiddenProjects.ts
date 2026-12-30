@@ -1,16 +1,18 @@
+import { useAtomValue } from "@effect/atom-react";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { resolveHiddenProjectRefs } from "../sidebarProjectGrouping";
 import { readProjects, useProjects } from "../state/entities";
+import { hiddenProjectKeysAtom } from "../state/server";
 import type { Project } from "../types";
-import { useUiStateStore } from "../uiStateStore";
 import { getClientSettings, useClientSettings } from "./useSettings";
 
-/** `environmentId:projectId` of the projects hidden on this device. */
+/** `environmentId:projectId` of the projects hidden in the primary environment. */
 export function useHiddenProjectRefs(): ReadonlySet<string> {
   const projects = useProjects();
   const settings = useClientSettings(selectProjectGroupingSettings);
-  const hiddenProjectKeys = useUiStateStore((store) => store.hiddenProjectKeys);
+  const hiddenProjectKeys = useAtomValue(hiddenProjectKeysAtom);
   return resolveHiddenProjectRefs({ projects, settings, hiddenProjectKeys });
 }
 
@@ -18,7 +20,7 @@ export function readHiddenProjectRefs(): ReadonlySet<string> {
   return resolveHiddenProjectRefs({
     projects: readProjects(),
     settings: selectProjectGroupingSettings(getClientSettings()),
-    hiddenProjectKeys: useUiStateStore.getState().hiddenProjectKeys,
+    hiddenProjectKeys: appAtomRegistry.get(hiddenProjectKeysAtom),
   });
 }
 
