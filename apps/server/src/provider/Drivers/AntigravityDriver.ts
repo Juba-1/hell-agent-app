@@ -145,7 +145,11 @@ const sharedProcessKey = (
   ]);
 
 const RememberedRuntimeModes = Schema.fromJsonString(
-  Schema.Struct({ authMethod: Schema.String, modes: Schema.Array(RuntimeMode) }),
+  Schema.Struct({
+    authMethod: Schema.String,
+    modes: Schema.Array(RuntimeMode),
+    accountEmail: Schema.optional(Schema.String),
+  }),
 );
 const decodeRememberedRuntimeModes = Schema.decodeUnknownOption(RememberedRuntimeModes);
 const encodeRememberedRuntimeModes = Schema.encodeSync(RememberedRuntimeModes);
@@ -487,7 +491,6 @@ export const AntigravityDriver: ProviderDriver<
       Effect.map((contents) =>
         decodeRememberedRuntimeModes(contents).pipe(
           Option.filter((saved) => saved.authMethod === auth.authMethod),
-          Option.map((saved) => saved.modes),
           Option.getOrUndefined,
         ),
       ),
@@ -1067,7 +1070,6 @@ export const AntigravityDriver: ProviderDriver<
         "getEvents" | "drainEvents" | "setModel"
       >,
     ) {
-      yield* provider.onSessionStarted(started);
       yield* authFlow.onSignedInElsewhere;
       yield* Stream.runForEach(runtime.getEvents(), (event) => {
         if (event._tag === "EventStreamBarrier") {
@@ -1101,6 +1103,7 @@ export const AntigravityDriver: ProviderDriver<
       // A new sign-in may be another account; drop any in-flight quota read first.
       onAuthenticated: (started, runtime) =>
         Effect.suspend(() => provider.onSignedIn).pipe(
+          Effect.andThen(() => provider.onSessionStarted(started)),
           Effect.andThen(publishCatalog(started, runtime)),
         ),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
@@ -1276,14 +1279,15 @@ export const AntigravityDriver: ProviderDriver<
       readAccountEmail: usage.accountEmail,
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
-      rememberRuntimeModes: (modes) =>
+      rememberRuntimeModes: (remembered) =>
         writeFileStringAtomically({
           filePath: runtimeModesPath,
-          contents: encodeRememberedRuntimeModes({ authMethod: auth.authMethod, modes }),
+          contents: encodeRememberedRuntimeModes({ authMethod: auth.authMethod, ...remembered }),
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
-          Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
+          Effect.tapError(() => Effect.logWarning("Could not save Antigravity permission modes.")),
+          Effect.isSuccess,
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
       supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
@@ -1355,10 +1359,10 @@ export const AntigravityDriver: ProviderDriver<
           models,
           supportsNativeGoals,
           profileDirectory,
-          onSessionStarted: (started, cwd, session) =>
+          observeSessionStart: (start, cwd, resumeSessionId) =>
             provider
-              .onSessionStarted(started, cwd, session)
-              .pipe(Effect.andThen(authFlow.onSignedInElsewhere)),
+              .observeSessionStart(start, cwd, resumeSessionId)
+              .pipe(Effect.tap(() => authFlow.onSignedInElsewhere)),
           onSessionEvent: (event, cwd) => {
             if (event._tag === "ConfigOptionsUpdated") {
               return provider.onConfigOptionsUpdated(event.configOptions);
@@ -1405,7 +1409,7 @@ export const AntigravityDriver: ProviderDriver<
             Scope.close(processScope, Exit.void),
             Effect.gen(function* () {
               const runtime = yield* makeDisposableRuntime({});
-              const started = yield* runtime.start();
+              const started = yield* provider.observeSessionStart(runtime.start());
               yield* publishCatalog(started, runtime);
             }),
           )
