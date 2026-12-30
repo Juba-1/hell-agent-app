@@ -1381,6 +1381,20 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       expected: "automation",
     },
     {
+      name: "a linked environment's workflow",
+      options: {
+        createdBy: "agent",
+        creationSource: "mcp",
+        workflowRun: {
+          environmentId: EnvironmentId.make("there"),
+          runId: "run-1",
+          workflow: "fix",
+          step: "write",
+        },
+      },
+      expected: "automation",
+    },
+    {
       name: "a message from an MCP tool",
       options: { createdBy: "agent", creationSource: "mcp" },
       expected: "agent",

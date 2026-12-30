@@ -601,6 +601,7 @@ export async function saveQueuedRunEdit(
     input: {
       threadId: ref.threadId,
       runId: edit.runId,
+      creationSource: "mobile",
       text: restoreAttachmentOnlyBootstrapPrompt(trimMessageText(text), attachments.length > 0),
       ...(modelSelection ? { modelSelection } : {}),
       edit: {

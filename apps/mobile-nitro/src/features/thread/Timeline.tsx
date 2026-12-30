@@ -312,6 +312,7 @@ const FLEX_ONE_MIN_ZERO = { flex: 1, minWidth: 0 } as const;
 const FLEX_SHRINK = { flexShrink: 1 } as const;
 const FLEX_SHRINK_MIN_ZERO = { flexShrink: 1, minWidth: 0 } as const;
 const NO_SHRINK = { flexShrink: 0 } as const;
+const WORKFLOW_LABEL_LAYOUT = { flexShrink: 0, maxWidth: "50%" } as const;
 const FLEX_GROW = { flexGrow: 1 } as const;
 const ICON_SLOT = { width: 20 } as const;
 const ICON_SLOT_TOP = { width: 20, paddingTop: 3 } as const;
@@ -501,14 +502,13 @@ export function automationRowId(messageId: string): string {
   return `automation:${messageId}`;
 }
 
+/** A message no one typed, from a scheduled task or a workflow run; it folds to one line. */
 export function isAutomationMessage(
   message: Extract<ThreadFeedEntry, { type: "message" }>["message"],
 ): boolean {
-  return (
-    message.role === "user" &&
-    !isThreadMoveMessage(message) &&
-    resolveUserMessagePresentation(message).attribution === "automation"
-  );
+  if (message.role !== "user" || isThreadMoveMessage(message)) return false;
+  const { attribution } = resolveUserMessagePresentation(message);
+  return attribution === "automation" || attribution === "workflow";
 }
 
 function UserMessageBubbleContent(props: {
@@ -666,12 +666,23 @@ function DeliveryBadge(props: {
   );
 }
 
-/** Automation prompts are long, repeated runbooks; a folded bubble keeps them out of the way. */
-const AutomationMessage = memo(function AutomationMessage(props: {
+interface FoldedPromptProps {
   readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
   readonly expanded: boolean;
   readonly continuesSteer: boolean;
-}) {
+}
+
+function AutomationMessage(props: FoldedPromptProps) {
+  const { threadRef } = useActions();
+  const { scheduledTaskId } = resolveUserMessagePresentation(props.entry.message);
+  const taskTitle = useScheduledTaskTitle(threadRef.environmentId, scheduledTaskId);
+  return <FoldedPromptMessage {...props} taskTitle={taskTitle} />;
+}
+
+/** Automation and workflow prompts are long, repeated runbooks; a folded bubble keeps them out of the way. */
+const FoldedPromptMessage = memo(function FoldedPromptMessage(
+  props: FoldedPromptProps & { readonly taskTitle?: string | undefined },
+) {
   const theme = useTheme();
   const styles = getTimelineThemeStyles(theme);
   const m = useMessages();
@@ -684,7 +695,6 @@ const AutomationMessage = memo(function AutomationMessage(props: {
       ? message.projectedItem.item.modelSwitch
       : undefined;
   const presentation = resolveUserMessagePresentation(message);
-  const taskTitle = useScheduledTaskTitle(threadRef.environmentId, presentation.scheduledTaskId);
   const body = splitUserMessageFileQuotes(
     withSecretNames(presentation.text),
     message.context?.records,
@@ -701,11 +711,12 @@ const AutomationMessage = memo(function AutomationMessage(props: {
   const markdown = text.length > 0 ? userMessageMarkdown(body.text, shown) : null;
   const attachments = message.attachments ?? [];
   const inlineAttachmentIds = inlineReferencedAttachmentIds(message);
-  const summary = (taskTitle ?? text.split(/\r?\n/, 1)[0] ?? "").normalize("NFC");
+  const summary = (props.taskTitle ?? text.split(/\r?\n/, 1)[0] ?? "").normalize("NFC");
   const hasBody =
     text.length > 0 || attachments.length > 0 || citations.length > 0 || body.quotes.length > 0;
   const rowId = automationRowId(message.id);
-  const scheduledTaskId = presentation.scheduledTaskId;
+  const { scheduledTaskId, workflowRun } = presentation;
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
 
   return (
     <View>
@@ -717,16 +728,20 @@ const AutomationMessage = memo(function AutomationMessage(props: {
           style={styles.userBubble}
         >
           <Pressable onPress={() => toggleRow(rowId)} layout={AUTOMATION_HEADER_LAYOUT}>
-            <Icon name="calendar.badge.clock" size={14} color={theme.userBubbleForegroundMuted} />
+            <Icon
+              name={workflowRun ? "point.3.connected.trianglepath.dotted" : "calendar.badge.clock"}
+              size={14}
+              color={theme.userBubbleForegroundMuted}
+            />
             <Text
               fontSize={14}
               fontWeight="medium"
               color={theme.userBubbleForegroundMuted}
               numberOfLines={1}
               iosRenderer="label"
-              layout={NO_SHRINK}
+              layout={workflowRun ? WORKFLOW_LABEL_LAYOUT : NO_SHRINK}
             >
-              {m(msg("Automation"))}
+              {workflowRun?.workflow ?? m(msg("Automation"))}
             </Text>
             {summary.length > 0 ? (
               <Text
@@ -777,6 +792,22 @@ const AutomationMessage = memo(function AutomationMessage(props: {
               >
                 <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
                   {m(msg("Open automation"))}
+                </Text>
+              </Pressable>
+            ) : null}
+            {workflowRun ? (
+              <Pressable
+                onPress={() =>
+                  navigation.push("WorkflowRun", {
+                    environmentId: workflowRun.environmentId,
+                    runId: workflowRun.runId,
+                    title: workflowRun.workflow,
+                  })
+                }
+                layout={AUTOMATION_LINK_LAYOUT}
+              >
+                <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+                  {m(msg("Open run"))}
                 </Text>
               </Pressable>
             ) : null}
@@ -2148,8 +2179,10 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
         return <AssistantMessage entry={entry} showMeta={props.row.showAssistantMeta} />;
       }
       if (isAutomationMessage(entry.message)) {
+        const { attribution } = resolveUserMessagePresentation(entry.message);
+        const PromptMessage = attribution === "workflow" ? FoldedPromptMessage : AutomationMessage;
         return (
-          <AutomationMessage
+          <PromptMessage
             entry={entry}
             expanded={props.row.expandedRowIds.includes(automationRowId(entry.message.id))}
             continuesSteer={props.row.continuesSteer === true}
