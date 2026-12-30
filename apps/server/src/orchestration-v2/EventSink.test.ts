@@ -413,7 +413,7 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
       title: "Which option?",
       completedAt: null,
       requestId: request.id,
-      questions: [],
+      questions: [{ id: "choice", header: "Choice", question: "Which option?", options: [] }],
     });
     let eventSeq = 0;
     const events = (
@@ -432,7 +432,12 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
         threadId,
         occurredAt: now,
       }));
+    const otherRequest = RuntimeRequestId.make("request:other");
+    const otherNode = NodeId.make("node:other");
+    const otherItem = TurnItemId.make("item:other");
+    const answers = { choice: "Apply" };
     const question = (status: {
+      readonly other?: boolean;
       readonly request: OrchestrationV2RuntimeRequest["status"];
       readonly node: OrchestrationV2ExecutionNode["status"];
       readonly item: OrchestrationV2TurnItem["status"];
@@ -442,6 +447,8 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
           type: "runtime-request.updated",
           payload: {
             ...request,
+            ...(status.other && { id: otherRequest, nodeId: otherNode }),
+            ...(status.request === "resolved" && { answers }),
             status: status.request,
             resolvedAt: status.request === "pending" ? null : now,
           },
@@ -450,6 +457,7 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
           type: "node.updated",
           payload: {
             ...node,
+            ...(status.other && { id: otherNode, runtimeRequestId: otherRequest }),
             status: status.node,
             completedAt: status.node === "waiting" ? null : now,
           },
@@ -458,6 +466,15 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
           type: "turn-item.updated",
           payload: {
             ...item,
+            ...(status.other && {
+              id: otherItem,
+              requestId: otherRequest,
+              nodeId: otherNode,
+              ordinal: 2,
+            }),
+            ...(status.item === "completed" && {
+              questionAnswer: { requestId: request.id, answers, attachmentsByQuestionId: {} },
+            }),
             status: status.item,
             completedAt: status.item === "waiting" ? null : now,
           },
@@ -474,6 +491,7 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
       events: [
         threadCreatedEvent("question-race:thread", thread),
         ...question({ request: "pending", node: "waiting", item: "waiting" }),
+        ...question({ other: true, request: "pending", node: "waiting", item: "waiting" }),
       ],
     });
     // The turn's terminal read the question as pending, then the user's answer committed first.
@@ -490,7 +508,30 @@ it.effect("drops a turn-end cancellation of a question answered after the termin
       events: staleCancellation,
     });
     assert.deepEqual(stored, []);
+    // A live Codex form closes in three separate adapter events.
+    for (const event of question({ request: "cancelled", node: "cancelled", item: "cancelled" })) {
+      assert.deepEqual(
+        yield* sink.write({ guardPendingRequestCancellations: true, events: [event] }),
+        [],
+      );
+    }
+    for (const event of question({
+      other: true,
+      request: "cancelled",
+      node: "cancelled",
+      item: "cancelled",
+    })) {
+      yield* sink.write({ guardPendingRequestCancellations: true, events: [event] });
+    }
     const projection = yield* projections.getThreadProjection(threadId);
+    const card = projection.turnItems.find((entry) => entry.id === item.id);
+    assert.deepEqual(card?.type === "user_input_request" && card.questionAnswer?.answers, answers);
+    assert.equal(
+      projection.runtimeRequests.find((entry) => entry.id === otherRequest)?.status,
+      "cancelled",
+    );
+    assert.equal(projection.nodes.find((entry) => entry.id === otherNode)?.status, "cancelled");
+    assert.equal(projection.turnItems.find((entry) => entry.id === otherItem)?.status, "cancelled");
     assert.equal(
       projection.runtimeRequests.find((entry) => entry.id === request.id)?.status,
       "resolved",
