@@ -13261,5 +13261,17 @@
   "b6a3887f9f88accc": ["Mixto · conectado en ", ["count"], " de ", ["total"]],
   "48f84d1e9a268072": ["Mixto · sesión iniciada en ", ["count"], " de ", ["total"]],
   "e093287cf174e3bb": "Sin permiso para cambiarlo",
-  "2b2a670d42a82cb0": "Desactivado"
+  "2b2a670d42a82cb0": "Desactivado",
+  "2b17b1f497cf2a61": "Actualiza el servidor de T3 Code de este entorno para ver el grafo de Git.",
+  "b4c56c4abf732a6e": "El grafo de Git solo está disponible en repositorios Git.",
+  "73b91be7be458d59": "Grafo de Git",
+  "6ad8d3d39d0320c6": [["count"], "+ archivos modificados"],
+  "2c0675cc4a73fd46": [["count", "plural", { "one": [["count"], " archivo modificado"], "other": [["count"], " archivos modificados"] }]],
+  "a90c82ace5f2afa2": ["Commits padre: ", ["parents"]],
+  "1f6b6c5e9ca7fdc7": "Aún no hay commits",
+  "94fe8edffea3a323": "Todos",
+  "f7de8f37162d36bd": "Historial actualizado. Actualiza para cargar commits anteriores.",
+  "57bff33017d55079": "Sin cambios",
+  "8c92f29a2b29adb5": "Cambios sin commit",
+  "931929553968e671": "Mostrar grafo de Git"
 }

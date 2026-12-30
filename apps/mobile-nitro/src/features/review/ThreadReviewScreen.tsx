@@ -73,6 +73,8 @@ import {
   getCachedReviewParsedDiff,
   getReadyReviewCheckpoints,
   getReviewSectionIdForCheckpoint,
+  getReviewSectionIdForCommit,
+  getReviewSectionIdForGit,
   type ReviewGitSectionKind,
   resolveReviewSelectedSectionId,
   reviewDefaultSectionFor,
@@ -140,7 +142,11 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
   }));
   const { thread, cwd, projectName } = useThreadWorkspace(threadRef);
   const access = useFilesystemReadAccess(environmentId);
-  const gitCwd = access.canReadFiles ? cwd : null;
+  // A file link's Open diff names a turn and a file in it; Git graph links may name a commit or cwd.
+  const target = inspector === undefined ? routeParams : null;
+  const reviewCwd = target?.cwd ?? cwd;
+  const repositoryScope = target?.cwd !== undefined && target.cwd !== cwd ? target.cwd : undefined;
+  const gitCwd = access.canReadFiles ? reviewCwd : null;
   const statusResult = useOptionalAtomValue(
     gitCwd === null ? null : vcsEnvironment.status({ environmentId, input: { cwd: gitCwd } }),
   );
@@ -154,8 +160,38 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
     ignoreWhitespace,
   );
   const branch = useGitPreview(environmentId, gitCwd, "branch-range", status, ignoreWhitespace);
-  const previewFor = (kind: ReviewGitSectionKind) =>
-    kind === "working-tree" ? workingTree : branch;
+  const commitAtom =
+    gitCwd !== null && target?.commitSha !== undefined
+      ? reviewEnvironment.diffPreview({
+          environmentId,
+          input: {
+            cwd: gitCwd,
+            commitSha: target.commitSha,
+            ...(ignoreWhitespace ? { ignoreWhitespace } : {}),
+          },
+        })
+      : null;
+  const commitResult = useOptionalAtomValue(commitAtom);
+  const commitSource =
+    commitResult === null
+      ? null
+      : (AsyncResult.getOrElse(commitResult, () => null)?.sources.find(
+          (source) => source.kind === "commit",
+        ) ??
+        AsyncResult.getOrElse(commitResult, () => null)?.sources[0] ??
+        null);
+  const commitState = () => {
+    if (access.isPending) return "loading" as const;
+    if (commitResult === null) return null;
+    if (commitResult._tag === "Failure") return "failed" as const;
+    return commitResult._tag === "Initial" || commitResult.waiting ? ("loading" as const) : null;
+  };
+  const previewFor = (kind: ReviewGitSectionKind | "commit") =>
+    kind === "working-tree"
+      ? workingTree
+      : kind === "branch-range"
+        ? branch
+        : { atom: commitAtom, result: commitResult };
   const gitSections = [workingTree, branch].flatMap(
     ({ result }) =>
       AsyncResult.getOrElse(result ?? AsyncResult.initial(), () => null)?.sources ?? [],
@@ -175,13 +211,25 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
       ),
     [thread],
   );
-  // A file link's Open diff names a turn and a file in it; the selection starts on that turn.
-  const target = inspector === undefined ? routeParams : null;
-  const [storedSectionId, setStoredSectionId] = useState<string | null>(() =>
-    target?.turnCount === undefined
-      ? null
-      : getReviewSectionIdForCheckpoint({ checkpointTurnCount: target.turnCount }),
-  );
+  type ReviewSectionPick =
+    | { readonly kind: "commit"; readonly sha: string }
+    | { readonly kind: "git"; readonly gitKind: ReviewGitSectionKind }
+    | { readonly kind: "turn"; readonly id: string };
+  const [pickedSection, setPickedSection] = useState<ReviewSectionPick | null>(null);
+  const requestedSectionId =
+    pickedSection !== null
+      ? pickedSection.kind === "commit"
+        ? getReviewSectionIdForCommit(pickedSection.sha, repositoryScope)
+        : pickedSection.kind === "git"
+          ? getReviewSectionIdForGit(pickedSection.gitKind, repositoryScope)
+          : pickedSection.id
+      : target?.commitSha !== undefined
+        ? getReviewSectionIdForCommit(target.commitSha, repositoryScope)
+        : target?.turnCount !== undefined
+          ? getReviewSectionIdForCheckpoint({ checkpointTurnCount: target.turnCount })
+          : target?.initialSection !== undefined
+            ? getReviewSectionIdForGit(target.initialSection, repositoryScope)
+            : null;
   const baseSections = buildReviewSectionItems({
     checkpoints,
     gitSections,
@@ -190,11 +238,26 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
       "working-tree": gitState("working-tree"),
       "branch-range": gitState("branch-range"),
     },
+    ...(repositoryScope !== undefined ? { repositoryScope } : {}),
+    ...(target?.commitSha !== undefined
+      ? {
+          commitSection: {
+            sha: target.commitSha,
+            source: commitSource,
+            state: commitState(),
+            subject: target.commitSubject ?? null,
+          },
+        }
+      : {}),
     rootName: projectName,
     resolve: m,
   });
   const defaultSection = useAtomValue(preferencesAtom, (p) => p.reviewDefaultSection);
-  const selectedId = resolveReviewSelectedSectionId(baseSections, storedSectionId, defaultSection);
+  const selectedId = resolveReviewSelectedSectionId(
+    baseSections,
+    requestedSectionId,
+    defaultSection,
+  );
   const checkpoint =
     checkpoints.find((item) => getReviewSectionIdForCheckpoint(item) === selectedId) ?? null;
 
@@ -224,7 +287,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
     baseSection?.kind === "turn" && turnText !== null
       ? { ...baseSection, diff: turnText }
       : baseSection;
-  const sectionKey = `${cwd ?? ""}:${section?.id ?? "none"}`;
+  const sectionKey = `${reviewCwd ?? ""}:${section?.id ?? "none"}`;
   const diffText = section?.diff;
   const files = section?.files;
   const truncated = section?.truncated;
@@ -376,8 +439,12 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
     section?.kind === "turn"
       ? turnResult === null || turnResult._tag === "Initial" || turnResult.waiting
       : section !== null && (section.isLoading || access.isPending);
+  const accessDeniedError =
+    !access.canReadFiles && !access.isPending && section?.kind !== "turn"
+      ? (access.error ?? m(msg("This connection cannot read local diffs.")))
+      : null;
   const error =
-    section?.kind === "turn"
+    (section?.kind === "turn"
       ? turnResult?._tag === "Failure"
         ? formatQueryError(turnResult.cause)
         : null
@@ -386,9 +453,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
             const { result } = previewFor(section.kind);
             return result?._tag === "Failure" ? formatQueryError(result.cause) : null;
           })()
-        : !access.canReadFiles && !access.isPending
-          ? (access.error ?? m(msg("This connection cannot read local diffs.")))
-          : null;
+        : null) ?? accessDeniedError;
   const empty =
     data.rows.length === 0
       ? error
@@ -397,7 +462,7 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
             title: m(msg("Couldn't load changes")),
             detail: error,
           }
-        : section === null && cwd === null
+        : section === null && reviewCwd === null
           ? { icon: "ellipsis", title: m(msg("Loading the thread's folder")), detail: "" }
           : loading || (section === null && access.isPending)
             ? { icon: "ellipsis", title: m(msg("Loading changes")), detail: "" }
@@ -531,9 +596,17 @@ export function ThreadReviewScreen(props?: { readonly inspector?: ThreadReviewIn
           ],
           onSelect: (id) => {
             if (id === "word-wrap") return setWordWrap((wrap) => !wrap);
-            if (baseSections.some((option) => option.id === id)) {
+            const picked = baseSections.find((option) => option.id === id);
+            if (picked !== undefined) {
               clearSelection();
-              setStoredSectionId(id);
+              if (picked.kind === "commit") {
+                const sha = target?.commitSha ?? picked.source?.headRef ?? null;
+                if (sha !== null) setPickedSection({ kind: "commit", sha });
+              } else if (picked.kind === "working-tree" || picked.kind === "branch-range") {
+                setPickedSection({ kind: "git", gitKind: picked.kind });
+              } else {
+                setPickedSection({ kind: "turn", id: picked.id });
+              }
               const reviewDefaultSection = reviewDefaultSectionFor(baseSections, id);
               if (
                 reviewDefaultSection !== null &&

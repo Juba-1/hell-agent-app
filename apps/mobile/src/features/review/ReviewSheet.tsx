@@ -7,7 +7,12 @@ import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarMenuItem } from "../../components/ui/AppBar.types";
-import { getReviewSectionIdForCheckpoint, type ReviewSectionItem } from "./reviewModel";
+import {
+  getReviewSectionIdForCheckpoint,
+  getReviewSectionIdForCommit,
+  getReviewSectionIdForGit,
+  type ReviewSectionItem,
+} from "./reviewModel";
 import { useReviewHeaderPresentation } from "./useReviewHeaderPresentation";
 import { T, useGT, Var, plural, part as gtPart } from "gt-react-native";
 import {
@@ -49,6 +54,10 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
+import {
+  gitRepositoryTargetFromRoute,
+  type GitRepositoryRouteParams,
+} from "../../state/thread-git-target";
 import { useReviewCacheForThread } from "./reviewState";
 import {
   isNativeReviewDiffDrawEvent,
@@ -133,6 +142,9 @@ function ReviewHeader(
                     id: "sections",
                     inline: true,
                     items: [
+                      ...(props.sectionMenu.commit
+                        ? [sectionAction(props.sectionMenu.commit, props.sectionMenu.commit.title)]
+                        : []),
                       sectionAction(
                         props.sectionMenu.branchChanges,
                         gt({ context: "diff section: branch changes" })`Changes`,
@@ -491,13 +503,20 @@ function ReviewFileNavigator({ files, sectionId, onSelectFile, ref }: ReviewFile
   );
 }
 
-type ReviewSheetProps = StaticScreenProps<{
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-  /** A turn's changed file to open at, from a chat file link's Open diff. */
-  readonly turnCount?: number;
-  readonly path?: string;
-}>;
+type ReviewSheetProps = StaticScreenProps<
+  {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    /** A turn's changed file to open at, from a chat file link's Open diff. */
+    readonly turnCount?: number;
+    readonly path?: string;
+    /** Opens directly on a Git diff section without overwriting the saved default preference. */
+    readonly initialSection?: "working-tree" | "branch-range";
+    /** Opens directly on a single commit's diff from the Git graph. */
+    readonly commitSha?: string;
+    readonly commitSubject?: string;
+  } & GitRepositoryRouteParams
+>;
 
 export function ReviewSheet(props: ReviewSheetProps) {
   const gt = useGT();
@@ -513,29 +532,53 @@ export function ReviewSheet(props: ReviewSheetProps) {
     threadId,
     turnCount: initialTurnCount,
     path: initialPath,
+    initialSection,
+    commitSha,
+    commitSubject,
+    repositoryCwd,
   } = props.route.params;
+  const repository = gitRepositoryTargetFromRoute(props.route.params);
+  const [explicitSectionCleared, setExplicitSectionCleared] = useState(false);
   const environment = useEnvironmentPresentation(environmentId);
   const retryEnvironment = useRetryEnvironment();
   const isEnvironmentReady = environment.presentation?.connection.phase === "connected";
   const { draftMessage, draftContext } = useThreadDraftForThread({ environmentId, threadId });
   const reviewCache = useReviewCacheForThread({ environmentId, threadId });
   const { selectedThreadCwd } = useSelectedThreadWorktree();
+  const effectiveCwd = repository?.cwd ?? selectedThreadCwd;
+  const repositoryScope =
+    repository !== undefined && repository.cwd !== selectedThreadCwd ? repository.cwd : undefined;
   const topContentInset = useContentTopInset();
   const bottomContentInset = useSheetContentBottomInset();
+
+  const initialSectionId =
+    !explicitSectionCleared && commitSha !== undefined
+      ? getReviewSectionIdForCommit(commitSha, repositoryScope)
+      : !explicitSectionCleared && initialSection !== undefined
+        ? getReviewSectionIdForGit(initialSection, repositoryScope)
+        : undefined;
 
   const {
     error,
     reviewSections,
     selectedSection,
     refreshSelectedSection,
-    selectSection,
+    selectSection: selectStoredSection,
     isSelectedSectionPending,
   } = useReviewSections({
     enabled: isEnvironmentReady,
     environmentId,
     threadId,
     reviewCache,
+    initialSectionId,
+    commitSha,
+    commitSubject,
+    repositoryCwd,
   });
+  const selectSection = (sectionId: string) => {
+    setExplicitSectionCleared(true);
+    selectStoredSection(sectionId);
+  };
   useReviewDiffPrewarming({
     threadKey: reviewCache.threadKey,
     sections: reviewSections,
@@ -570,7 +613,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
   } = useReviewDiffData({
     threadKey: reviewCache.threadKey,
     environmentId,
-    cwd: selectedThreadCwd,
+    cwd: effectiveCwd,
     selectedSection,
     draftMessage,
     draftContext,
@@ -826,7 +869,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     return <>{children}</>;
   })();
   const headerSubtitle = [
-    selectedRepository?.name,
+    selectedSection?.kind === "commit" ? selectedSection.subtitle : selectedRepository?.name,
     headerDiffSummary.additions,
     headerDiffSummary.deletions,
     pendingReviewCommentCount > 0
@@ -857,7 +900,8 @@ export function ReviewSheet(props: ReviewSheetProps) {
         title={headerTitleText}
         subtitle={headerSubtitle}
         androidSubtitle={androidHeaderSubtitle}
-        selectedThreadCwd={selectedThreadCwd}
+        selectedThreadCwd={effectiveCwd}
+        repository={repository}
         sectionMenu={sectionMenu}
         selectedSection={selectedSection}
         showSectionToolbar={showSectionToolbar}

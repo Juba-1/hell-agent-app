@@ -12721,5 +12721,17 @@
   "b6a3887f9f88accc": ["Mixed · connected on ", ["count"], " of ", ["total"]],
   "48f84d1e9a268072": ["Mixed · signed in on ", ["count"], " of ", ["total"]],
   "e093287cf174e3bb": "No permission to change it",
-  "2b2a670d42a82cb0": "Turned off"
+  "2b2a670d42a82cb0": "Turned off",
+  "2b17b1f497cf2a61": "Update this environment's T3 Code server to view the Git graph.",
+  "b4c56c4abf732a6e": "Git graph is only available in Git repositories.",
+  "73b91be7be458d59": "Git graph",
+  "6ad8d3d39d0320c6": [["count"], "+ files changed"],
+  "2c0675cc4a73fd46": [["count", "plural", { "one": [["count"], " file changed"], "other": [["count"], " files changed"] }]],
+  "a90c82ace5f2afa2": ["Parent commits: ", ["parents"]],
+  "1f6b6c5e9ca7fdc7": "No commits yet",
+  "94fe8edffea3a323": "All",
+  "f7de8f37162d36bd": "History updated. Refresh to load older commits.",
+  "57bff33017d55079": "No changes",
+  "8c92f29a2b29adb5": "Uncommitted changes",
+  "931929553968e671": "Show Git graph"
 }

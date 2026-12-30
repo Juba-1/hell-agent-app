@@ -12995,5 +12995,17 @@
   "b6a3887f9f88accc": ["Blandat · ansluten på ", ["count"], " av ", ["total"]],
   "48f84d1e9a268072": ["Blandat · inloggad på ", ["count"], " av ", ["total"]],
   "e093287cf174e3bb": "Ingen behörighet att ändra",
-  "2b2a670d42a82cb0": "Avstängd"
+  "2b2a670d42a82cb0": "Avstängd",
+  "2b17b1f497cf2a61": "Uppdatera T3 Code-servern i den här miljön för att visa Git-grafen.",
+  "b4c56c4abf732a6e": "Git-grafen är bara tillgänglig i Git-repositorier.",
+  "73b91be7be458d59": "Git-graf",
+  "6ad8d3d39d0320c6": [["count"], "+ ändrade filer"],
+  "2c0675cc4a73fd46": [["count", "plural", { "one": [["count"], " ändrad fil"], "other": [["count"], " ändrade filer"] }]],
+  "a90c82ace5f2afa2": ["Föräldracommits: ", ["parents"]],
+  "1f6b6c5e9ca7fdc7": "Inga commits ännu",
+  "94fe8edffea3a323": "Alla",
+  "f7de8f37162d36bd": "Historiken uppdaterades. Uppdatera för att läsa in äldre commits.",
+  "57bff33017d55079": "Inga ändringar",
+  "8c92f29a2b29adb5": "Ej committade ändringar",
+  "931929553968e671": "Visa Git-graf"
 }

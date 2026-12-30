@@ -14128,5 +14128,17 @@
   "b6a3887f9f88accc": ["Różnie · połączono na ", ["count"], " z ", ["total"]],
   "48f84d1e9a268072": ["Różnie · zalogowano na ", ["count"], " z ", ["total"]],
   "e093287cf174e3bb": "Brak uprawnień do zmiany",
-  "2b2a670d42a82cb0": "Wyłączone"
+  "2b2a670d42a82cb0": "Wyłączone",
+  "2b17b1f497cf2a61": "Zaktualizuj serwer T3 Code tego środowiska, aby wyświetlić graf Git.",
+  "b4c56c4abf732a6e": "Graf Git jest dostępny tylko w repozytoriach Git.",
+  "73b91be7be458d59": "Graf Git",
+  "6ad8d3d39d0320c6": [["count"], "+ zmienionych plików"],
+  "2c0675cc4a73fd46": [["count", "plural", { "one": [["count"], " zmieniony plik"], "few": [["count"], " zmienione pliki"], "other": [["count"], " zmienionych plików"] }]],
+  "a90c82ace5f2afa2": ["Commity nadrzędne: ", ["parents"]],
+  "1f6b6c5e9ca7fdc7": "Brak commitów",
+  "94fe8edffea3a323": "Wszystkie",
+  "f7de8f37162d36bd": "Historia została zaktualizowana. Odśwież, aby załadować starsze commity.",
+  "57bff33017d55079": "Brak zmian",
+  "8c92f29a2b29adb5": "Niezacommitowane zmiany",
+  "931929553968e671": "Pokaż graf Git"
 }
