@@ -1,6 +1,7 @@
 import { LISTENER_OWNER_ENV, listenerOwner } from "@t3tools/provider-core/server/listenerOwner";
 import * as Layer from "effect/Layer";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { userTextOfExpandedCitations } from "@t3tools/shared/assistantCitations";
 import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
@@ -231,9 +232,9 @@ import {
   readClaudeInChromeDefaultEnabled,
 } from "../../provider/Drivers/ClaudeChrome.ts";
 import {
+  claudeSkillSteerText,
   hasClaudeSkillMention,
   planClaudeSkillDispatch,
-  steerInvokesClaudeSkill,
   type ClaudeSkillTarget,
 } from "../../provider/Drivers/ClaudeSkillDispatch.ts";
 import {
@@ -7769,8 +7770,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     planSelectionTransition: Effect.fn("ClaudeAdapter.planSelectionTransition")(function () {
       return Effect.succeed(turnScopedSelectionTransition());
     }),
-    // A skill expands only from a `/name` block, which Claude Code holds for a turn of its own,
-    // so a steer naming one would sit unread until the running turn ends.
     needsOwnTurn: Effect.fn("ClaudeAdapter.needsOwnTurn")(function ({
       text,
       providerThreadId,
@@ -7779,7 +7778,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       readonly providerThreadId: string;
     }) {
       const skills = runningTurnSkills.get(providerThreadId)?.skills;
-      return Effect.succeed(skills !== undefined && steerInvokesClaudeSkill(text, skills));
+      return Effect.succeed(
+        skills !== undefined && claudeSkillSteerText(text, skills) === undefined,
+      );
     }),
     readSteers: Effect.fn("ClaudeAdapter.readSteers")(function* ({ cwd, providerThread, steers }) {
       const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
@@ -18735,17 +18736,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 detail: `Claude provider turn ${turnInput.providerTurnId} is not the active turn.`,
               });
             }
-            // A skill expands only from a `/name` block, which Claude Code holds for a turn of its own,
-            // so a steer naming one would sit unread until this turn ends. Declining runs it next.
-            if (hasClaudeSkillMention(turnInput.message.text)) {
-              const skills = yield* userInvocableSkills(currentTurn.input.runtimePolicy.cwd);
-              if (steerInvokesClaudeSkill(turnInput.message.text, skills)) {
-                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
-                  driver: CLAUDE_PROVIDER,
-                  providerThreadId: turnInput.providerThread.id,
-                  providerTurnId: turnInput.providerTurnId,
-                });
-              }
+            // Read again rather than from `runningTurnSkills`: a skill can become user-only mid-turn.
+            const skills = hasClaudeSkillMention(
+              userTextOfExpandedCitations(turnInput.message.text),
+            )
+              ? yield* userInvocableSkills(currentTurn.input.runtimePolicy.cwd)
+              : undefined;
+            if (skills && claudeSkillSteerText(turnInput.message.text, skills) === undefined) {
+              return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver: CLAUDE_PROVIDER,
+                providerThreadId: turnInput.providerThread.id,
+                providerTurnId: turnInput.providerTurnId,
+              });
             }
             // Claude echoes this uuid once it accepts the steer.
             const steerUuid = claudeSteerUuid({
@@ -18787,8 +18789,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 )
               ).promptEffort,
             );
+            const steerText = (skills && claudeSkillSteerText(promptText, skills)) ?? promptText;
             const prompt = yield* makeClaudeUserMessageWithAttachments({
-              text: promptText,
+              text: steerText,
               attachments: turnInput.message.attachments,
               // "now" can interrupt a reply or a tool that cannot move to the background.
               priority: "next",
@@ -18801,10 +18804,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               Effect.provideService(Path.Path, path),
             );
             // Claude holds slash-prefixed prompts for a separate turn even at "next" priority.
-            // A second slash in the first word identifies a path, so send it literally.
-            const steerMessage: SDKUserMessage = /^\/[^\s/]*\//u.test(promptText)
-              ? { ...prompt, client_composed: true }
-              : prompt;
+            // A path (a second slash in the first word) or an opening skill goes literally instead.
+            const opensWithSkill =
+              steerText.trimStart().startsWith("/") && !promptText.trimStart().startsWith("/");
+            const steerMessage: SDKUserMessage =
+              opensWithSkill || /^\/[^\s/]*\//u.test(promptText)
+                ? { ...prompt, client_composed: true }
+                : prompt;
             // Notes this turn's prompt or an earlier steer already carried are not sent again.
             const appContext = turnInput.appContext ?? [];
             const seenAppContext =
