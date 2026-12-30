@@ -1,3 +1,12 @@
+import {
+  applyMarkdownEdits,
+  type MarkdownEdit,
+  markdownHasHtml,
+  type MarkdownNode,
+  markdownWithHtml,
+  parseMarkdownSource,
+  splitLeadingBom,
+} from "@t3tools/client-runtime/markdown-html";
 import { fileLinkLabel } from "@t3tools/shared/fileLinks";
 import { markdownWithWholeDisplayMath, mayContainMath } from "@t3tools/shared/markdownDisplayMath";
 import { markdownMathRanges } from "@t3tools/shared/markdownMath";
@@ -1078,16 +1087,89 @@ const HTML_IMAGE = /<img\b/i;
 /** For the iOS renderer, whose md4c reads display math only inside a paragraph. */
 export const markdownWithWholeMath = cached((text) => markdownWithWholeDisplayMath(text, true));
 
+function plainText(node: MarkdownNode): string {
+  if ("children" in node) return node.children.map(plainText).join("");
+  if (node.type === "image") return node.alt ?? "";
+  return node.type === "break" ? " " : "value" in node ? node.value : "";
+}
+
+function holdsImage(node: MarkdownNode): boolean {
+  return node.type === "image" || ("children" in node && node.children.some(holdsImage));
+}
+
+/** A block's converted HTML as Android's line-based renderer reads it: a link is one flat, literal line. */
+function markdownForAndroid(markdown: string): string {
+  // Formulas stand aside, so flattening a link cannot read `$a*b*c$` as emphasis.
+  const formulas = markdownMathRanges(markdown);
+  // The marker is a character the text does not hold, also not as an entity the parser decodes.
+  const text = decodeMarkdownString(markdown);
+  let code = 0xe000;
+  while (text.includes(String.fromCharCode(code))) code += 1;
+  const marker = String.fromCharCode(code);
+  const source = applyMarkdownEdits(
+    markdown,
+    formulas.map(({ start, end }, index) => ({
+      start,
+      end,
+      content: `${marker}${index}${marker}`,
+    })),
+  );
+  const edits: MarkdownEdit[] = [];
+  const visit = (node: MarkdownNode) => {
+    const start = node.position?.start.offset ?? 0;
+    const end = node.position?.end.offset ?? 0;
+    if (node.type === "image") {
+      edits.push({ start, end, content: source.slice(start, end).replace(/\\&/g, "&") });
+    } else if (node.type === "link" && source[start] === "[") {
+      const words = plainText(node).replace(/\s+/g, " ").trim();
+      // An image without a name leaves the address, and a link with nothing in it goes.
+      const label = (words || (holdsImage(node) ? node.url : "")).replace(/[\\[\]`|]/g, "\\$&");
+      // The parsed label ends before the indent or quote marker of a "]" on its own line.
+      const labelEnd = node.children.at(-1)?.position?.end.offset ?? start + 1;
+      const destination = source.slice(source.indexOf("](", labelEnd), end);
+      const content = label && `[${label}${destination.replace(/\\&|&amp;/g, "&")}`;
+      edits.push({ start, end, content });
+    } else if ("children" in node) node.children.forEach(visit);
+  };
+  visit(parseMarkdownSource(source));
+  return applyMarkdownEdits(source, edits).replace(
+    new RegExp(`${marker}(\\d+)${marker}`, "g"),
+    (_, index) => formulas[index]!.source,
+  );
+}
+
+/** Block by block, so a finished block reads the same whatever HTML follows it. */
+function markdownWithAndroidHtml(markdown: string): string {
+  if (!markdownHasHtml(markdown)) return markdown;
+  const [, source] = splitLeadingBom(markdown);
+  const edits = parseMarkdownSource(markdown).children.flatMap((node): MarkdownEdit[] => {
+    const start = source.lastIndexOf("\n", node.position!.start.offset! - 1) + 1;
+    const end = node.position!.end.offset!;
+    const block = source.slice(start, end);
+    const converted = markdownWithHtml(block);
+    return converted === block ? [] : [{ start, end, content: markdownForAndroid(converted) }];
+  });
+  return applyMarkdownEdits(markdown, edits);
+}
+
+function markdownWithNativeHtml(text: string, nativeAutolinks: boolean): string {
+  const markdown = nativeAutolinks ? markdownWithHtml(text) : markdownWithAndroidHtml(text);
+  // remark leaves an `<img>` whose attribute holds a table's `|` as text.
+  return HTML_IMAGE.test(markdown) ? markdownWithHtmlImages(markdown) : markdown;
+}
+
 export function markdownWithoutFileLinks(text: string, nativeAutolinks: boolean) {
-  const markdown = markdownWithHtmlImages(text);
+  const markdown = markdownWithNativeHtml(text, nativeAutolinks);
   return nativeAutolinks ? markdownWithNativeAutolinks(markdown) : markdown;
 }
 
 function streamedPreparedMarkdown(nativeAutolinks: boolean, windowsDrivePaths?: boolean) {
   const fileLink = inlineCodeFileLinkRegexFor(windowsDrivePaths);
+  // The fold leaves a reply with block HTML whole, so the tags a block holds are inline.
   const prepared = (block: string) => {
+    const html = markdownWithNativeHtml(block, nativeAutolinks);
     const { markdown, closed } = multilineFileLinks(
-      nativeAutolinks ? wrapNativeAutolinks(block) : block,
+      nativeAutolinks ? wrapNativeAutolinks(html) : html,
       fileLink,
     );
     return { markdown: markdownWithProseFileLinks(markdown, windowsDrivePaths), closed };
@@ -1131,7 +1213,7 @@ function streamedPreparedMarkdown(nativeAutolinks: boolean, windowsDrivePaths?: 
 const preparedByOptions = new Map<string, (text: string) => string>();
 
 /**
- * The Markdown the native view is given: HTML images as Markdown images, multiline and bare file
+ * The Markdown the native view is given: HTML as the Markdown it stands for, multiline and bare file
  * paths as links, and bare URLs as `<url>` where the renderer parses with md4c (`nativeAutolinks`). A
  * reply's finished blocks are prepared once, so while it streams each update prepares only the
  * block still being written.
