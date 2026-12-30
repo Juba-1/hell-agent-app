@@ -24,8 +24,6 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { parseCliArgs } from "@t3tools/shared/cliArgs";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as LaunchedChild from "../process/launchedChild.ts";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -57,9 +55,9 @@ import {
   makeClaudeEnvironment,
 } from "./Drivers/ClaudeHome.ts";
 import {
-  claudeLaunchArgParseOptions,
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
+  hasMachineWideLaunchArgSettings,
   readClaudeLaunchArgSettings,
   readClaudeSettingsEnv,
   SkillOverrides,
@@ -357,6 +355,10 @@ export type ClaudeCapabilitiesProbe = {
   readonly settingsBaseUrl?: string;
 };
 
+/** Claude Code names an environment token, from its settings too, as the source of its login. */
+export const usesOauthToken = ({ tokenSource }: Pick<ClaudeCapabilitiesProbe, "tokenSource">) =>
+  tokenSource === "CLAUDE_CODE_OAUTH_TOKEN";
+
 function claudeEffectiveBaseUrl(settings: { readonly effective?: unknown } | undefined) {
   const env =
     settings?.effective && typeof settings.effective === "object" && "env" in settings.effective
@@ -531,6 +533,7 @@ const CLAUDE_LAUNCH_ARG_AUTH_ENV = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
 ] as const;
 
 // Claude Code drops the whole --settings layer, disableAllHooks included, over any value these
@@ -561,12 +564,7 @@ const readClaudeLaunchArgProbeSettings = Effect.fn("readClaudeLaunchArgProbeSett
   FileSystem.FileSystem | Path.Path
 > {
   const path = yield* Path.Path;
-  const value =
-    parseCliArgs(claudeSettings.launchArgs, claudeLaunchArgParseOptions).flags.settings?.trim() ??
-    "";
-  const machineWide =
-    value.startsWith("{") ||
-    (value.length > 0 && path.isAbsolute(expandHomePath(value, yield* HostProcess.HomeDirectory)));
+  const machineWide = yield* hasMachineWideLaunchArgSettings(claudeSettings);
   const settings = yield* readClaudeLaunchArgSettings({
     settings: claudeSettings,
     cwd: cwd ?? null,
@@ -1075,6 +1073,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const resetCredits =
     resolveResetCredits &&
     capabilities.subscriptionType &&
+    !usesOauthToken(capabilities) &&
     !usageLimits.unavailable &&
     parsedVersion
       ? yield* resolveResetCredits(parsedVersion)

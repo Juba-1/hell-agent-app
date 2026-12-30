@@ -5,7 +5,13 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  ProviderSessionId,
+  RunAttemptId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
@@ -36,13 +42,17 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
+import * as DelegateLaunches from "../orchestration-v2/DelegateLaunches.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ResetCreditCoordinator from "./resetCreditCoordinator.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import { makeProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
+import {
+  makeProviderInstanceRegistry,
+  ProviderInstanceRegistry,
+} from "./ProviderInstanceRegistry.ts";
 import { ProviderDriverError } from "./Errors.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
@@ -575,6 +585,106 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("a Claude token's usage limit holds delegates only on that token", () =>
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+
+      const fixtures = yield* makeTildeProviderFixtures();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const otherHomePath = yield* fs.makeTempDirectoryScoped();
+      for (const [homePath, organizationUuid] of [
+        [fixtures.claudeHomePath, "org-a"],
+        [otherHomePath, "org-b"],
+      ] as const) {
+        yield* fs.writeFileString(
+          path.join(homePath, ".claude.json"),
+          JSON.stringify({ oauthAccount: { organizationUuid } }),
+        );
+      }
+      const limited = ProviderInstanceId.make("token_a");
+      const sameToken = ProviderInstanceId.make("token_a_again");
+      const otherToken = ProviderInstanceId.make("token_b");
+      const savedLogin = ProviderInstanceId.make("saved_login");
+      const settingsToken = ProviderInstanceId.make("settings_token");
+      const entry = (token = "", homePath = fixtures.claudeHomePath): ProviderInstanceConfig => ({
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        usageAccess: "allowed",
+        environment: [{ name: "CLAUDE_CODE_OAUTH_TOKEN", value: token, sensitive: false }],
+        config: makeClaudeConfig({
+          enabled: true,
+          binaryPath: fixtures.claudeBinaryPath,
+          homePath,
+        }),
+      });
+      const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+        drivers: [ClaudeDriver],
+        configMap: {
+          [limited]: entry("fake-token-a"),
+          [sameToken]: entry("fake-token-a", otherHomePath),
+          [otherToken]: entry("fake-token-b"),
+          [savedLogin]: entry(),
+          [settingsToken]: {
+            ...entry("fake-token-a"),
+            config: makeClaudeConfig({
+              enabled: true,
+              binaryPath: fixtures.claudeBinaryPath,
+              homePath: fixtures.claudeHomePath,
+              launchArgs: `--settings '{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"fake-token-c"}}'`,
+            }),
+          },
+        },
+      });
+      for (const instance of yield* registry.listInstances) yield* instance.snapshot.refresh;
+
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const acquire = (id: ProviderInstanceId) =>
+          launches.acquire(id, ThreadId.make("parent"), RunAttemptId.make(id), {
+            capacity: 5,
+            release: Effect.void,
+          });
+        yield* acquire(limited);
+        const now = yield* DateTime.now;
+        yield* launches.observe(limited, {
+          id: TurnItemId.make("weekly-limit"),
+          providerThreadId: null,
+          startedAt: now,
+          updatedAt: now,
+          status: "failed",
+          failure: {
+            class: "usage_limit",
+            code: null,
+            message: "You've hit your weekly limit",
+            retryable: false,
+            resetAt: DateTime.formatIso(DateTime.add(now, { days: 2 })),
+          },
+        });
+        // The other home's saved organization must not read as a new login for the token.
+        yield* TestClock.adjust("1 second");
+        yield* (yield* registry.getInstance(sameToken))!.snapshot.refresh;
+        for (const id of [limited, sameToken]) {
+          expect(yield* Effect.flip(acquire(id))).toMatchObject({ _tag: "DelegateQuotaExceeded" });
+        }
+        for (const id of [otherToken, savedLogin, settingsToken]) {
+          const { valid } = yield* acquire(id);
+          expect(yield* valid).toBe(true);
+        }
+        // A token edited in Claude's settings while the server runs is another account.
+        yield* fs.writeFileString(
+          path.join(otherHomePath, "settings.json"),
+          JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "fake-token-d" } }),
+        );
+        const { valid } = yield* acquire(sameToken);
+        expect(yield* valid).toBe(true);
+      }).pipe(
+        Effect.provide(DelegateLaunches.layer),
+        Effect.provideService(ProviderInstanceRegistry, registry),
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("scopes Claude's one-probe fallback to the logged-in organization", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;
@@ -825,6 +935,19 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         const after = yield* instance!.snapshot.refresh;
         expect(after.usageLimits?.resetCredits?.nextCreditId).toBe("grant_a");
         expect(after.auth.workspaceId).toBe("fake-org");
+
+        // A token is another account, so the saved login's resets are not its own.
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { homePath } = entry.config as ClaudeSettings;
+        yield* fs.writeFileString(
+          path.join(homePath, "settings.json"),
+          JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "fake-token" } }),
+        );
+        yield* instance!.invalidateCaches ?? Effect.void;
+        const withToken = yield* instance!.snapshot.refresh;
+        expect(withToken.usageLimits?.windows).not.toHaveLength(0);
+        expect(withToken.usageLimits?.resetCredits).toBeUndefined();
       }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
   );
 

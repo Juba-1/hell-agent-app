@@ -756,6 +756,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                     }
                     return snapshot;
                   }),
+                delegatedWaitState: (_, { subagents }) =>
+                  Effect.succeed({ limitedRunIds: new Set(), subagents }),
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 findAppOwnedTaskThreadId: () => Effect.succeed(null),
                 dispatch: (command) =>
@@ -917,6 +919,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                       ? parentProjection
                       : { ...childProjection, runs: childRuns },
                   ),
+                delegatedWaitState: (_, { subagents }) =>
+                  Effect.succeed({ limitedRunIds: new Set(), subagents }),
                 delegatedTaskResultPending: () =>
                   readFails
                     ? Effect.fail(new OrchestratorProjectionError({ threadId: childThreadId }))
@@ -1017,6 +1021,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                   Effect.succeed(
                     threadId === parentThreadId ? parentProjection : childProjection(),
                   ),
+                delegatedWaitState: (_, { subagents }) =>
+                  Effect.succeed({ limitedRunIds: new Set(), subagents }),
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 dispatch: () => Effect.succeed(emptyDispatchResult),
               }),
@@ -1307,6 +1313,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                       : Effect.succeed(childProjection),
                   getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
                   listAppOwnedChildThreadIds: () => Effect.succeed([]),
+                  delegatedWaitState: (_, { subagents }) =>
+                    Effect.succeed({ limitedRunIds: new Set(), subagents }),
                   delegatedTaskResultPending: () => Effect.succeed(false),
                   stopDelegatedTasks: () => Effect.void,
                   cancelDelegatedTask: ({ command }) =>
@@ -1915,6 +1923,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                     threadId === parentThreadId ? parentProjection([task()]) : child(),
                   ),
                 getThreadEventSequence: () => Effect.succeed(0),
+                delegatedWaitState: (_, { subagents }) =>
+                  Effect.succeed({ limitedRunIds: new Set(), subagents }),
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 streamStoredEventsFrom: (input) =>
                   input?.threadId === eventThreadId && input.eventType === eventType
@@ -2035,6 +2045,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                     input.threadId === parentThreadId ? parentProjection([task]) : childProjection,
                   ),
                 getThreadEventSequence: () => Effect.succeed(0),
+                delegatedWaitState: (_, { subagents }) =>
+                  Effect.succeed({ limitedRunIds: new Set(), subagents }),
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 streamStoredEventsFrom: () =>
                   Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
