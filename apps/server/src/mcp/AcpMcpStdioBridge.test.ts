@@ -556,4 +556,367 @@ describe("AcpMcpStdioBridge", () => {
       expect(error.rpcError).toEqual(rpcError);
     }),
   );
+
+  it("preserves JSON-RPC errors on non-2xx responses in acp-mcp-call and ignores non-JSON-RPC bodies", async () => {
+    const originalEnvironment = process.env;
+    const originalExitCode = process.exitCode;
+    using _environment = {
+      [Symbol.dispose]: () => {
+        process.env = originalEnvironment;
+        process.exitCode = originalExitCode;
+      },
+    };
+    process.env = {
+      ...originalEnvironment,
+      T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:1/mcp",
+      T3_ACP_MCP_AUTHORIZATION: "Bearer bridge-test",
+    };
+    using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      const message = JSON.parse(String(init?.body)) as { id?: string; method: string };
+      if (message.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (message.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { protocolVersion: "2025-06-18" },
+        });
+      }
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32602, message: "Tool 'memory_retain' not found" },
+        },
+        { status: 400 },
+      );
+    });
+    using _output = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    using errors = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+
+    await runAcpMcpCliFastPath("acp-mcp-call", ["memory_retain", "{}"]);
+
+    expect(process.exitCode).toBe(1);
+    expect(errors).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("tools of other MCP servers are not served here"),
+    );
+  });
+
+  it.effect(
+    "falls back to HTTP status error in mcpToolSession on non-JSON-RPC JSON error bodies and keeps raw diagnostics in cause",
+    () =>
+      Effect.gen(function* () {
+        const rpcFailure = yield* mcpToolSession({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          clientName: "t3-thread-cli",
+          fetchImplementation: async () =>
+            Response.json(
+              {
+                jsonrpc: "2.0",
+                id: "t3-cli-0",
+                error: {
+                  code: -32602,
+                  message: "Invalid params",
+                  data: { secretDetail: "raw-diagnostic-payload" },
+                },
+              },
+              { status: 400 },
+            ),
+        }).pipe(Effect.scoped, Effect.asVoid, Effect.flip);
+
+        expect(rpcFailure.rpcError).toEqual({ code: -32602, message: "Invalid params" });
+        expect(rpcFailure.message).toBe(
+          "T3 Code MCP endpoint responded with HTTP 400: Invalid params",
+        );
+        expect(rpcFailure.message).not.toContain("raw-diagnostic-payload");
+        expect(rpcFailure.cause).toEqual({
+          jsonrpc: "2.0",
+          id: "t3-cli-0",
+          error: {
+            code: -32602,
+            message: "Invalid params",
+            data: { secretDetail: "raw-diagnostic-payload" },
+          },
+        });
+
+        const error = yield* mcpToolSession({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          clientName: "t3-thread-cli",
+          fetchImplementation: async () =>
+            Response.json(
+              {
+                error: "invalid_mcp_credential",
+                message: "A valid T3 Code MCP credential is required.",
+              },
+              { status: 401 },
+            ),
+        }).pipe(Effect.scoped, Effect.asVoid, Effect.flip);
+
+        expect(error.rpcError).toBeUndefined();
+        expect(error.message).toContain("HTTP 401");
+      }),
+  );
+
+  it.effect(
+    "preserves valid JSON-RPC errors on non-2xx responses in runAcpMcpStdioBridge and falls back otherwise",
+    () =>
+      Effect.gen(function* () {
+        const { input, written, bridge } = makeHarness(async (request) => {
+          const message = (await request.json()) as { id?: number; method?: string };
+          if (message.method === "unknown/method") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: message.id,
+                error: { code: -32601, message: "Method not found: unknown/method" },
+              },
+              { status: 404 },
+            );
+          }
+          if (message.method === "expired/session") {
+            return Response.json(
+              {
+                jsonrpc: "2.0",
+                id: null,
+                error: {
+                  code: -32600,
+                  message: "Unknown or expired MCP-Session-Id",
+                  data: { expired: true },
+                },
+              },
+              { status: 404 },
+            );
+          }
+          return Response.json({ error: "invalid_mcp_credential" }, { status: 401 });
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "unknown/method" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "expired/session" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        const replies = written.map((line) => JSON.parse(line) as { id: unknown; error: unknown });
+        expect(replies).toEqual(
+          expect.arrayContaining([
+            {
+              jsonrpc: "2.0",
+              id: 1,
+              error: { code: -32601, message: "Method not found: unknown/method" },
+            },
+            {
+              jsonrpc: "2.0",
+              id: 0,
+              error: {
+                code: -32600,
+                message: "Unknown or expired MCP-Session-Id",
+                data: { expired: true },
+              },
+            },
+            {
+              jsonrpc: "2.0",
+              id: 2,
+              error: {
+                code: -32603,
+                message: "T3 Code MCP endpoint responded with HTTP 401.",
+              },
+            },
+          ]),
+        );
+      }),
+  );
+
+  it.effect(
+    "handles JSON-RPC batch arrays as one response array, preserving session order and rejecting invalid entries",
+    () =>
+      Effect.gen(function* () {
+        const { input, written, requests, bridge } = makeHarness(async (request) => {
+          const message = (await request.json()) as { id?: number; method?: string };
+          if (message.method === "initialize") {
+            return Response.json(
+              { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } },
+              { headers: { "mcp-session-id": "batch-session" } },
+            );
+          }
+          if (message.id === undefined) {
+            return new Response(null, { status: 202 });
+          }
+          if (message.method === "tools/fail") {
+            return new Response("upstream broke", { status: 500 });
+          }
+          return Response.json({ jsonrpc: "2.0", id: message.id, result: { ok: true } });
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+
+        input.write(
+          `${JSON.stringify([
+            { jsonrpc: "2.0", id: 1, method: "initialize" },
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            { jsonrpc: "2.0", id: 2, method: "tools/list" },
+            { jsonrpc: "2.0", id: 3, method: "tools/fail" },
+            {},
+            null,
+            42,
+            [{ jsonrpc: "2.0", id: 99, method: "nested" }],
+          ])}\n`,
+        );
+        input.write(`${JSON.stringify([{ jsonrpc: "2.0", method: "notifications/progress" }])}\n`);
+        input.write("[]\n");
+        input.write("123\n");
+        input.write("{}\n");
+        input.end();
+        yield* Fiber.join(fiber);
+
+        const messages = written.map((line) => JSON.parse(line) as unknown);
+        const batchResponse = messages.find(Array.isArray);
+        expect(batchResponse).toEqual([
+          { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18" } },
+          { jsonrpc: "2.0", id: 2, result: { ok: true } },
+          {
+            jsonrpc: "2.0",
+            id: 3,
+            error: { code: -32603, message: "T3 Code MCP endpoint responded with HTTP 500." },
+          },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        ]);
+        const singleErrors = messages.filter((message) => !Array.isArray(message));
+        expect(singleErrors).toEqual([
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        ]);
+        expect(requests.some((entry) => entry.body === "{}")).toBe(false);
+        const toolsListRequest = requests.find((entry) => entry.body.includes('"tools/list"'));
+        expect(toolsListRequest?.headers.get("mcp-session-id")).toBe("batch-session");
+        expect(toolsListRequest?.headers.get("mcp-protocol-version")).toBe("2025-06-18");
+      }),
+  );
+
+  it.effect(
+    "does not block a batch response array on a long-lived subscriptions/listen SSE stream",
+    () =>
+      Effect.gen(function* () {
+        const batchWritten = Promise.withResolvers<ReadonlyArray<unknown>>();
+        const ackWritten = Promise.withResolvers<unknown>();
+        const listChangedWritten = Promise.withResolvers<unknown>();
+        const subscriptionCancelled = Promise.withResolvers<void>();
+        const subscriptionControllerReady =
+          Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+        const input = new NodeStream.PassThrough();
+        const written: Array<unknown> = [];
+        const fiber = yield* Effect.forkChild(
+          runAcpMcpStdioBridge({
+            endpoint: "http://127.0.0.1:1/mcp",
+            authorization: "Bearer bridge-test",
+            input,
+            output: {
+              write: (chunk) => {
+                const parsed = JSON.parse(chunk) as unknown;
+                written.push(parsed);
+                if (Array.isArray(parsed)) {
+                  batchWritten.resolve(parsed);
+                } else if (
+                  typeof parsed === "object" &&
+                  parsed !== null &&
+                  "method" in parsed &&
+                  parsed.method === "notifications/subscriptions/acknowledged"
+                ) {
+                  ackWritten.resolve(parsed);
+                } else if (
+                  typeof parsed === "object" &&
+                  parsed !== null &&
+                  "method" in parsed &&
+                  parsed.method === "notifications/tools/list_changed"
+                ) {
+                  listChangedWritten.resolve(parsed);
+                }
+              },
+            },
+            fetchImplementation: async (_url, init) => {
+              const body = JSON.parse(String(init?.body ?? "{}")) as {
+                readonly id?: unknown;
+                readonly method?: unknown;
+              };
+              if (body.method === "subscriptions/listen") {
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    start: (controller) => {
+                      subscriptionControllerReady.resolve(controller);
+                      controller.enqueue(
+                        new TextEncoder().encode(
+                          'data: {"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true}}}\n\n',
+                        ),
+                      );
+                    },
+                    cancel: () => {
+                      subscriptionCancelled.resolve();
+                    },
+                  }),
+                  { headers: { "content-type": "text/event-stream" } },
+                );
+              }
+              return Response.json({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { tools: [{ name: "echo" }] },
+              });
+            },
+          }),
+        );
+
+        const _meta = {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": { name: "agent", version: "1.0.0" },
+        };
+        input.write(
+          `${JSON.stringify([
+            {
+              jsonrpc: "2.0",
+              id: 9,
+              method: "subscriptions/listen",
+              params: { notifications: { toolsListChanged: true }, _meta },
+            },
+            { jsonrpc: "2.0", id: 2, method: "tools/list", params: { _meta } },
+          ])}\n`,
+        );
+
+        const subscriptionController = yield* Effect.promise(
+          () => subscriptionControllerReady.promise,
+        );
+        expect(yield* Effect.promise(() => batchWritten.promise)).toEqual([
+          { jsonrpc: "2.0", id: 2, result: { tools: [{ name: "echo" }] } },
+        ]);
+        expect(yield* Effect.promise(() => ackWritten.promise)).toMatchObject({
+          method: "notifications/subscriptions/acknowledged",
+        });
+
+        subscriptionController.enqueue(
+          new TextEncoder().encode(
+            'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
+          ),
+        );
+        expect(yield* Effect.promise(() => listChangedWritten.promise)).toEqual({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+        });
+
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 9 } })}\n`,
+        );
+        yield* Effect.promise(() => subscriptionCancelled.promise);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(written).toHaveLength(3);
+      }),
+  );
 });

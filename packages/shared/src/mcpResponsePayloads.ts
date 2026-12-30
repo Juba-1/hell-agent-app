@@ -1,6 +1,10 @@
 // oxlint-disable effecttsgo/global-json-in-effect -- parses opaque MCP response payloads that each caller decodes with its own schema
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+
+// Non-2xx error bodies are best-effort diagnostics; bound reads so a stalled body cannot hang callers.
+const ERROR_RESPONSE_BODY_TIMEOUT = "5 seconds";
 
 const SSE_EVENT_SEPARATOR = /(?:\r\n|\r(?!\n)|\n){2}/u;
 // A separator is at most four characters, so one that a new chunk completes starts within the
@@ -69,6 +73,43 @@ const scopedReader = (body: ReadableStream<Uint8Array>) =>
 
 export const discardResponseBody = (response: Response): Effect.Effect<void> =>
   Effect.promise(() => response.body?.cancel().catch(() => undefined) ?? Promise.resolve());
+
+export interface JsonRpcErrorEnvelope {
+  readonly jsonrpc: "2.0";
+  readonly id?: string | number | null;
+  readonly error: { readonly code: number; readonly message: string; readonly data?: unknown };
+}
+
+function isJsonRpcErrorEnvelope(value: unknown): value is JsonRpcErrorEnvelope {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { jsonrpc, id, error } = value as Record<string, unknown>;
+  if (jsonrpc !== "2.0" || "result" in value) return false;
+  if (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "number")
+    return false;
+  if (typeof error !== "object" || error === null || Array.isArray(error)) return false;
+  const { code, message } = error as Record<string, unknown>;
+  return typeof code === "number" && Number.isFinite(code) && typeof message === "string";
+}
+
+export function readJsonRpcErrorResponse(
+  response: Response,
+): Effect.Effect<JsonRpcErrorEnvelope | null> {
+  const mediaType = (response.headers.get("content-type") ?? "").split(";", 1)[0]!.trim();
+  if (response.body === null || mediaType.toLowerCase() !== "application/json") {
+    return discardResponseBody(response).pipe(Effect.as(null));
+  }
+  return Stream.runHead(responsePayloads(response, () => null)).pipe(
+    Effect.timeoutOption(ERROR_RESPONSE_BODY_TIMEOUT),
+    Effect.map((result) =>
+      Option.isSome(result) &&
+      Option.isSome(result.value) &&
+      isJsonRpcErrorEnvelope(result.value.value)
+        ? result.value.value
+        : null,
+    ),
+    Effect.orElseSucceed(() => null),
+  );
+}
 
 export function responsePayloads<E>(
   response: Response,

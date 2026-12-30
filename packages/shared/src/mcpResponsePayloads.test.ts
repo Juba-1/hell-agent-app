@@ -2,8 +2,9 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
-import { responsePayloads } from "./mcpResponsePayloads.ts";
+import { readJsonRpcErrorResponse, responsePayloads } from "./mcpResponsePayloads.ts";
 
 it.effect("reads SSE line endings across byte-chunk boundaries without splitting CRLF", () =>
   Effect.gen(function* () {
@@ -116,7 +117,7 @@ it.effect("picks the SSE reader from the media type alone, whatever its case", (
   }),
 );
 
-it.effect.each(["text/event-stream"])(
+it.effect.each(["text/event-stream", "application/json"])(
   "releases a stalled %s response body when its consumer is interrupted",
   (contentType) =>
     Effect.gen(function* () {
@@ -149,4 +150,103 @@ it.effect.each(["text/event-stream"])(
         if (body.locked) controller.close();
       }
     }),
+);
+
+it.effect("reads valid JSON-RPC error envelopes and rejects non-JSON-RPC error bodies", () =>
+  Effect.gen(function* () {
+    const valid = new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        error: { code: -32602, message: "Tool 'x' not found", data: { detail: true } },
+      }),
+      { status: 400, headers: { "content-type": "Application/JSON; charset=utf-8" } },
+    );
+    expect(yield* readJsonRpcErrorResponse(valid)).toEqual({
+      jsonrpc: "2.0",
+      id: 7,
+      error: { code: -32602, message: "Tool 'x' not found", data: { detail: true } },
+    });
+
+    const nonJsonRpc = new Response(
+      JSON.stringify({ error: "invalid_mcp_credential", message: "auth required" }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+    expect(yield* readJsonRpcErrorResponse(nonJsonRpc)).toBeNull();
+
+    const plainText = new Response(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32600, message: "bad" } }),
+      { status: 400, headers: { "content-type": "text/plain" } },
+    );
+    expect(yield* readJsonRpcErrorResponse(plainText)).toBeNull();
+
+    const malformed = new Response("{not-json", {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    });
+    expect(yield* readJsonRpcErrorResponse(malformed)).toBeNull();
+
+    const hasResult = new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {},
+        error: { code: -32600, message: "both" },
+      }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    expect(yield* readJsonRpcErrorResponse(hasResult)).toBeNull();
+  }),
+);
+
+it.effect("cancels and unlocks a stalled JSON error body on timeout or interruption", () =>
+  Effect.gen(function* () {
+    const makeStalledResponse = () => {
+      const reading = Promise.withResolvers<void>();
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start(value) {
+            controller = value;
+          },
+          pull() {
+            reading.resolve();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const response = new Response(body, {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+      return { body, controller, reading, response };
+    };
+
+    const timedOut = makeStalledResponse();
+    const timedOutFiber = yield* readJsonRpcErrorResponse(timedOut.response).pipe(Effect.forkChild);
+    yield* Effect.promise(() => timedOut.reading.promise);
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(timedOutFiber)).toBeNull();
+    try {
+      expect(() => timedOut.controller.enqueue(new TextEncoder().encode("{}"))).toThrow(TypeError);
+      expect(timedOut.body.locked).toBe(false);
+    } finally {
+      if (timedOut.body.locked) timedOut.controller.close();
+    }
+
+    const interrupted = makeStalledResponse();
+    const interruptedFiber = yield* readJsonRpcErrorResponse(interrupted.response).pipe(
+      Effect.forkChild,
+    );
+    yield* Effect.promise(() => interrupted.reading.promise);
+    yield* Fiber.interrupt(interruptedFiber);
+    try {
+      expect(() => interrupted.controller.enqueue(new TextEncoder().encode("{}"))).toThrow(
+        TypeError,
+      );
+      expect(interrupted.body.locked).toBe(false);
+    } finally {
+      if (interrupted.body.locked) interrupted.controller.close();
+    }
+  }),
 );
