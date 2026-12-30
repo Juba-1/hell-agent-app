@@ -295,6 +295,18 @@ function rgbChannels(color: string): readonly [number, number, number] | null {
   return [Number.parseInt(red, 16), Number.parseInt(green, 16), Number.parseInt(blue, 16)];
 }
 
+/**
+ * Also reads `rgb()` and `rgba()`, dropping the opacity. Not for contrast math, where a faint
+ * white overlay would count as a white surface and turn the text on it black.
+ */
+function rgbChannelsIgnoringAlpha(color: string): readonly [number, number, number] | null {
+  const value = color.trim();
+  const match = RGB_FUNCTION.exec(value);
+  if (!match) return rgbChannels(value);
+  const [, red = "0", green = "0", blue = "0"] = match;
+  return [rgbFunctionChannel(red), rgbFunctionChannel(green), rgbFunctionChannel(blue)];
+}
+
 /** Native chips require opaque hex; flatten translucent roles. */
 export function flattenThemeColor(color: string, surface: string): string {
   const alphaHex = /^#([\da-f]{6})([\da-f]{2})$/i.exec(color);
@@ -340,7 +352,7 @@ function relativeLuminance(channels: readonly [number, number, number]): number 
 }
 
 export function isDarkThemeColor(color: string): boolean {
-  const channels = rgbChannels(color);
+  const channels = rgbChannelsIgnoringAlpha(color);
   return channels !== null && relativeLuminance(channels) < 0.18;
 }
 
@@ -627,12 +639,10 @@ function rgbFunctionChannel(value: string): number {
  * there, which native views reject. A colour in a form not handled here comes back unchanged.
  */
 export function themeColorWithAlpha(color: string, alpha: number): string {
-  const channels = rgbChannels(color);
+  const channels = rgbChannelsIgnoringAlpha(color);
   if (channels) {
     return `rgba(${channels[0]}, ${channels[1]}, ${channels[2]}, ${alpha})`;
   }
-  const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(color);
-  if (rgb) return `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})`;
 
   const value = themeColorToNativeColor(color.trim());
   if (value !== color) return themeColorWithAlpha(value, alpha);
@@ -640,11 +650,6 @@ export function themeColorWithAlpha(color: string, alpha: number): string {
   if (shortHex) {
     const [, red = "0", green = "0", blue = "0"] = shortHex;
     return themeColorWithAlpha(`#${red}${red}${green}${green}${blue}${blue}`, alpha);
-  }
-  const rgbFunction = RGB_FUNCTION.exec(value);
-  if (rgbFunction) {
-    const [, red = "0", green = "0", blue = "0"] = rgbFunction;
-    return `rgba(${rgbFunctionChannel(red)}, ${rgbFunctionChannel(green)}, ${rgbFunctionChannel(blue)}, ${alpha})`;
   }
   const named = NAMED_COLORS[value.toLowerCase()];
   return named === undefined ? color : themeColorWithAlpha(`#${named}`, alpha);
