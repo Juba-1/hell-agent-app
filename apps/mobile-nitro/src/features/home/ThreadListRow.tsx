@@ -11,6 +11,7 @@ import {
   workingDurationShownMs,
 } from "@t3tools/client-runtime/state/models";
 import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks";
+import { canTogglePromptSuggestions } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import { canMarkThreadUnread } from "@t3tools/client-runtime/state/thread-selection";
 import type {
   EnvironmentProject,
@@ -1379,6 +1380,9 @@ function ThreadListRowView(props: ThreadRowData) {
       case "unpin":
         void Actions.unpinThread(thread);
         return;
+      case "prompt-suggestions":
+        void Actions.setThreadPromptSuggestions(thread, !!thread.promptSuggestionsDisabled);
+        return;
       case "auto-settle:enabled":
         void Actions.setThreadAutoSettle(thread, true);
         return;
@@ -1523,6 +1527,7 @@ function ThreadListRowView(props: ThreadRowData) {
         thread.worktreePath !== null &&
         project?.isScratch === true &&
         config?.environment.capabilities.threadProjectFromScratch === true,
+      canToggleSuggestions: canOperate && canTogglePromptSuggestions(config),
       canGroupThreads,
       threadGroups,
       resolve: m,
@@ -2006,6 +2011,7 @@ function threadRowMenu(input: {
   readonly canMoveWorkspace: boolean;
   readonly canContinueElsewhere: boolean;
   readonly canTurnIntoProject: boolean;
+  readonly canToggleSuggestions: boolean;
   readonly canGroupThreads: boolean;
   readonly threadGroups: ReadonlyArray<ThreadGroup>;
   readonly resolve: MessageResolver;
@@ -2195,7 +2201,16 @@ function threadRowMenu(input: {
     handOff,
     destructive: [DELETE],
   };
-  const trailingWithArchive = [...copy, ...autoSettle, ARCHIVE];
+  const promptSuggestions: RowMenuAction[] = input.canToggleSuggestions
+    ? [
+        {
+          id: "prompt-suggestions",
+          title: m(msg("Suggest next prompt")),
+          on: !thread.promptSuggestionsDisabled,
+        },
+      ]
+    : [];
+  const trailingWithArchive = [...copy, ...promptSuggestions, ...autoSettle, ARCHIVE];
   const layout = (parts: Parameters<typeof layoutThreadListRowMenuActions<RowMenuAction>>[0]) =>
     layoutThreadListRowMenuActions<RowMenuAction>(parts, m).map(toMenuEntry);
   const settle: RowMenuAction = {

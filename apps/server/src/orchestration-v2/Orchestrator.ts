@@ -6835,6 +6835,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return {
             ...thread,
             ...(command.title === undefined ? {} : { title: command.title, titleRenamed: true }),
+            ...(command.promptSuggestionsDisabled === undefined
+              ? {}
+              : { promptSuggestionsDisabled: command.promptSuggestionsDisabled }),
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
             ...(command.limitRecovery !== undefined &&
             limitRecovery?.snooze === true &&
@@ -20950,7 +20953,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
+    const commit = eventSink
       .commitCommand({
         commandId: command.commandId,
         threadId: commandThreadId(command),
@@ -20987,6 +20990,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+
+    // Clear during the original opt-out because a replay after re-enabling could erase a newer suggestion.
+    const optingOut =
+      command.type === "thread.metadata.update" && command.promptSuggestionsDisabled === true;
+    const committed = yield* optingOut
+      ? commit.pipe(
+          Effect.tap((result) =>
+            result.committed
+              ? providerSessions.clearPromptSuggestion(command.threadId)
+              : Effect.void,
+          ),
+          Effect.uninterruptible,
+        )
+      : commit;
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
