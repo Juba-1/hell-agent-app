@@ -744,6 +744,8 @@ export interface ProjectionRecordFilter {
     readonly runId: RunId;
     readonly shared?: true;
   };
+  /** Blanks each subagent's prompt, up to 120k characters, for reads that never show it. */
+  readonly omitSubagentPrompts?: true;
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly nodeRunId?: RunId;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
@@ -2145,8 +2147,31 @@ const forkRunIdsJson = Schema.fromJsonString(Schema.Array(RunId));
 const decodeForkRunIds = Schema.decodeUnknownEffect(forkRunIdsJson);
 const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
 
-const decodeThreadPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
+// A thread or run row is read many times between writes, and its stored text always decodes to
+// the same record, so the most recent decodes are kept by that text. Records are never mutated.
+const DECODED_PAYLOAD_CACHE_SIZE = 256;
+const decodeByStoredText = <A, E, R>(decode: (input: unknown) => Effect.Effect<A, E, R>) => {
+  const decoded = new Map<string, A>();
+  return (input: unknown): Effect.Effect<A, E, R> => {
+    if (typeof input !== "string") return decode(input);
+    const cached = decoded.get(input);
+    if (cached !== undefined) {
+      decoded.delete(input);
+      decoded.set(input, cached);
+      return Effect.succeed(cached);
+    }
+    return Effect.tap(decode(input), (value) =>
+      Effect.sync(() => {
+        decoded.set(input, value);
+        if (decoded.size > DECODED_PAYLOAD_CACHE_SIZE) {
+          decoded.delete(decoded.keys().next().value!);
+        }
+      }),
+    );
+  };
+};
+const decodeThreadPayload = decodeByStoredText(
+  Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema)),
 );
 
 const overlayThreadUpdatedAt = <T extends { readonly updatedAt: DateTime.Utc }>(
@@ -2168,8 +2193,8 @@ const decodePullRequestThreadRow = (row: ThreadPayloadRow) =>
   decodePullRequestThread(row.payload_json).pipe(
     Effect.map((thread) => overlayThreadUpdatedAt(thread, row.updated_at)),
   );
-const decodeRunPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2RunJsonSchema),
+const decodeRunPayload = decodeByStoredText(
+  Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2RunJsonSchema)),
 );
 const decodeRunAttemptPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
@@ -6627,7 +6652,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? Effect.succeed([])
             : window === undefined
               ? sql<PayloadRow>`
-            SELECT payload_json
+            SELECT ${filter?.omitSubagentPrompts === true ? sql`json_set(payload_json, '$.prompt', '') AS payload_json` : sql`payload_json`}
             FROM orchestration_v2_projection_subagents AS subagent
               ${
                 // This index holds run_id, so other runs' tasks are skipped without loading them.
@@ -9460,6 +9485,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `;
       if (rows.length === 0) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
     });
+    // A row of the thread proves it exists, so only a read that found nothing asks which it was.
+    const requireThreadOnMiss = (threadId: ThreadId, found: boolean) =>
+      found ? Effect.void : requireThread(threadId);
     const controlReadError = (threadId: ThreadId) => (cause: unknown) =>
       isProjectionStoreThreadNotFoundError(cause)
         ? cause
@@ -9525,10 +9553,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
-            yield* requireThread(threadId);
             const rows =
               yield* sql<PayloadRow>`SELECT payload_json FROM orchestration_v2_projection_plans
           WHERE thread_id = ${threadId} AND plan_id = ${planId}`;
+            yield* requireThreadOnMiss(threadId, rows.length > 0);
             return rows[0] === undefined ? undefined : yield* decodePlanJson(rows[0].payload_json);
           }),
         )
@@ -9556,13 +9584,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       "ProjectionStore.hasRunInterruptRequest",
     )(
       function* (threadId, runId) {
-        yield* requireThread(threadId);
         // The literal type lets SQLite use the partial stop-request index.
         const rows = yield* sql<{ readonly found: number }>`
           SELECT 1 AS found FROM orchestration_v2_projection_turn_items
             INDEXED BY orchestration_v2_projection_turn_items_stop_request_idx
           WHERE thread_id = ${threadId} AND run_id = ${runId} AND type = 'run_interrupt_request' AND status <> 'cancelled'
           LIMIT 1`;
+        yield* requireThreadOnMiss(threadId, rows.length > 0);
         return rows.length > 0;
       },
       (effect, threadId, _runId) =>
@@ -9590,11 +9618,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
-            yield* requireThread(threadId);
             const rows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_runtime_requests
           WHERE thread_id = ${threadId} AND runtime_request_id = ${requestId}
         `;
+            yield* requireThreadOnMiss(threadId, rows.length > 0);
             return rows[0] === undefined
               ? undefined
               : yield* decodeRuntimeRequestPayload(rows[0].payload_json);
@@ -10184,13 +10212,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
-            yield* requireThread(threadId);
             const rows = yield* sql<PayloadRow>`
           SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
           JOIN orchestration_v2_projection_runs AS run
             ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
           WHERE run.thread_id = ${threadId} AND run.run_id = ${runId}
             AND message.thread_id = ${threadId}`;
+            yield* requireThreadOnMiss(threadId, rows.length > 0);
             return rows[0] === undefined
               ? undefined
               : yield* decodeMessagePayload(rows[0].payload_json);
@@ -10285,10 +10313,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql
         .withTransaction(
           Effect.gen(function* () {
-            yield* requireThread(threadId);
             const rows = yield* sql<PayloadRow>`
           SELECT payload_json FROM orchestration_v2_projection_runs
           WHERE run_id = ${runId} AND thread_id = ${threadId}`;
+            yield* requireThreadOnMiss(threadId, rows.length > 0);
             return rows[0] === undefined
               ? undefined
               : yield* decodeRunPayload(rows[0].payload_json);

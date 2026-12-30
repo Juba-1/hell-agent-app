@@ -9,7 +9,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 
-export function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
+function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   return taskIds.length === 1
     ? `Delegated task finished. Read the result with task_status ${JSON.stringify({ taskId: taskIds[0] })}`
     : `Delegated tasks finished. Call task_status once per taskId in ${JSON.stringify(taskIds)}`;
