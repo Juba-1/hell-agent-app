@@ -17,6 +17,8 @@ import {
   IssueUnavailableError,
   issueTrackerBindingScopes,
   type IssueTrackerAccountId,
+  type IssueActivity,
+  type IssueActivityInput,
   type IssueCandidates,
   type IssueCandidatesInput,
   type IssueCommentInput,
@@ -234,6 +236,10 @@ export class IssueService extends Context.Service<
     readonly comments: (
       input: IssueCommentsPageInput,
     ) => Effect.Effect<IssueCommentsPage, IssueError>;
+    /** Everything past a detail's `activityCursor`. A `brief` read may leave out events. */
+    readonly activity: (
+      input: IssueActivityInput & { readonly brief?: boolean },
+    ) => Effect.Effect<IssueActivity, IssueError>;
     readonly templates: (input: IssueScopeRef) => Effect.Effect<IssueTemplateList, IssueError>;
     readonly candidates: (
       input: IssueCandidatesInput,
@@ -779,6 +785,24 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const activity: IssueService["Service"]["activity"] = (input) =>
+    requireProject(input).pipe(
+      Effect.flatMap((project) =>
+        project.api.getIssueActivity === undefined
+          ? Effect.fail(unsupported("activity", "reading more activity"))
+          : project.api
+              .getIssueActivity({
+                cwd: project.project.workspaceRoot,
+                host: project.host,
+                scope: project.scope,
+                key: input.key,
+                cursor: input.cursor,
+                brief: input.brief === true,
+              })
+              .pipe(Effect.mapError(toIssueError("activity"))),
+      ),
+    );
+
   const templates: IssueService["Service"]["templates"] = (input) =>
     requireProject(input).pipe(
       Effect.flatMap((project) =>
@@ -1138,6 +1162,7 @@ const make = Effect.gen(function* () {
     detail: traced("detail", detail),
     linkMetadata: traced("linkMetadata", linkMetadata),
     comments: traced("comments", comments),
+    activity: traced("activity", activity),
     templates: traced("templates", templates),
     candidates: interactive(traced("candidates", candidates)),
     create: interactive(traced("create", create)),
