@@ -55,6 +55,7 @@ import {
   mergeRestartCancelledBackgroundWork,
   latestStartedRun,
   neverStarted,
+  rosterTaskEnded,
   rosterTaskOfItem,
   withRosterTask,
 } from "./RestartBackgroundNote.ts";
@@ -1156,7 +1157,8 @@ export const make = Effect.gen(function* () {
             if (
               cancelledBackgroundNativeIds.has(task.taskId) ||
               (task.parentTaskId !== undefined &&
-                cancelledBackgroundNativeIds.has(task.parentTaskId))
+                cancelledBackgroundNativeIds.has(task.parentTaskId)) ||
+              rosterTaskEnded(task, providerThread.id, projection)
             )
               continue;
             cancelledBackgroundNativeIds.add(task.taskId);
