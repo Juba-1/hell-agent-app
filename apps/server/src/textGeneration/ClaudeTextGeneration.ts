@@ -129,6 +129,12 @@ function claudeErrorResult(stdout: string): string | undefined {
     .findLast((result) => result.length > 0);
 }
 
+// The CLI names the spent allowance, such as "Opus limit", "Fable 5 limit" or "monthly spend limit".
+const CLAUDE_USAGE_LIMIT =
+  /^(?:you[’']ve hit your (?!rate )(?:\S+ ){0,4}limit|you[’']re out of (?:extra usage|usage credits)|Claude AI usage limit reached)\b/i;
+const CLAUDE_POOL_COOLDOWN =
+  /^API Error: Request rejected \(429\) · All credentials for model [^\s()]+ are cooling down\b/;
+
 export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(function* (
   claudeSettings: ClaudeSettings,
   environment?: NodeJS.ProcessEnv,
@@ -441,9 +447,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         const detail =
           claudeErrorResult(stdoutDetail) ??
           (stderrDetail.length > 0 ? stderrDetail : stdoutDetail);
+        const diagnostic = detail.slice(detail.lastIndexOf("\n") + 1);
         return Effect.fail(
           new TextGenerationError({
             operation,
+            usageLimit:
+              CLAUDE_USAGE_LIMIT.test(diagnostic) || CLAUDE_POOL_COOLDOWN.test(diagnostic),
             detail:
               detail.length > 0
                 ? `Claude CLI command failed: ${detail}`

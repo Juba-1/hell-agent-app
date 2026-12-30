@@ -62,7 +62,7 @@ const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotF
 const PROVIDER_REFUSAL = /\b(?:40[13]|forbidden|unauthori[sz]ed|quota|usage limit)\b/iu;
 
 const isRetryableFailure = (error: unknown) =>
-  !(isTextGenerationError(error) && PROVIDER_REFUSAL.test(error.detail));
+  !(isTextGenerationError(error) && (error.usageLimit || PROVIDER_REFUSAL.test(error.detail)));
 
 function failureMessage(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
@@ -181,6 +181,17 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // The thread may have switched providers since its first message, so the run decides.
+  const initialRunModel = Effect.fn("ThreadTitleRegenerationService.initialRunModel")(
+    function* (threadId: ThreadId, messageId: MessageId) {
+      const { runs } = yield* threads.getThreadRecords(threadId, ["runs"], {
+        runForMessageId: messageId,
+      });
+      return runs.find((run) => run.userMessageId === messageId)?.modelSelection;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
@@ -262,6 +273,9 @@ const make = Effect.gen(function* () {
         ...(referencedTitles.length === 0 ? {} : { referencedThreadTitles: referencedTitles }),
         instructions: settings.threadTitleInstructions,
         modelSelection: settings.textGenerationModelSelection,
+        ...(input.kind.type === "initial"
+          ? { threadModelSelection: initialRunModel(input.threadId, input.kind.messageId) }
+          : {}),
         projectId: projection.thread.projectId,
       });
       if (result.declined) {

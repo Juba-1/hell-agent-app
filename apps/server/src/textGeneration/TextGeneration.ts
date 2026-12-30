@@ -1,18 +1,30 @@
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { TextGenerationError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { isProviderAvailable, isProviderTextGenerationCapable } from "@t3tools/contracts/server";
+import {
+  isProviderAvailable,
+  isProviderTextGenerationCapable,
+  type ServerProvider,
+} from "@t3tools/contracts/server";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
+import {
+  isAttachmentOnlyBootstrapPrompt,
+  replaceComposerContextReferences,
+} from "@t3tools/shared/composerContextReferences";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
-import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
+import type {
+  BranchNameGenerationInput,
+  ProviderTextGeneration,
+} from "@t3tools/provider-core/server/textGeneration";
 
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -81,7 +93,12 @@ export const make = Effect.gen(function* () {
     invoke: (
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
+      backupMessage?: string,
     ) => Effect.Effect<A, TextGenerationError>,
+    naming?: Pick<
+      BranchNameGenerationInput,
+      "threadModelSelection" | "message" | "responseTimeout"
+    > & { readonly instructions?: string | undefined },
   ) {
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     const rejectedId = selection.instanceId;
@@ -115,17 +132,77 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read fallback model settings.",
-              cause,
-            }),
-        ),
+    const settingsForFallback = serverSettings.getSettings.pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Could not read fallback model settings.",
+            cause,
+          }),
+      ),
+    );
+    const eligible = (provider: ServerProvider | undefined, model: string, at: number) =>
+      provider?.enabled === true &&
+      provider.installed &&
+      provider.auth.status !== "unauthenticated" &&
+      provider.status !== "error" &&
+      isProviderAvailable(provider) &&
+      isProviderTextGenerationCapable(provider) &&
+      provider.models.find((candidate) => candidate.slug === model)?.supportsTextGeneration !==
+        false &&
+      !exhaustedUsageWindow(provider, at, model);
+
+    const tryThreadModel = Effect.fnUntraced(function* (failure: TextGenerationError) {
+      const text = replaceComposerContextReferences(naming?.message ?? "", () => " ")
+        .trim()
+        .replace(/^Ultrathink:\s*/i, "");
+      if (
+        !naming?.threadModelSelection ||
+        !text ||
+        isAttachmentOnlyBootstrapPrompt(text) ||
+        naming.instructions?.trim()
+      )
+        return yield* failure;
+      const target = yield* naming.threadModelSelection;
+      // An explicit provider option can route a shared ACP model to another account.
+      if (
+        !target ||
+        target.instanceId === selection.instanceId ||
+        target.options?.some((option) => option.id === "provider")
+      )
+        return yield* failure;
+      const remaining =
+        Duration.toMillis(Duration.fromInputUnsafe(naming.responseTimeout ?? "45 seconds")) -
+        (DateTime.toEpochMillis(yield* DateTime.now) - now);
+      if (remaining <= 0) return yield* failure;
+      // The model slug can select an upstream account within the thread's provider.
+      const backup = Effect.gen(function* () {
+        const settings = yield* settingsForFallback;
+        if (!resolveProjectProviderInstanceEnabled(settings, projectId ?? null, target.instanceId))
+          return yield* failure;
+        const instance = yield* registry.getInstance(target.instanceId);
+        if (!instance) return yield* failure;
+        const provider = yield* instance.snapshot.getSnapshot;
+        if (!eligible(provider, target.model, DateTime.toEpochMillis(yield* DateTime.now)))
+          return yield* failure;
+        return yield* invoke(
+          instance.textGeneration,
+          {
+            instanceId: target.instanceId,
+            model: target.model,
+          },
+          text,
+        ).pipe(Effect.provideService(TextGenerationOperations.RequireExactModel, true));
+      });
+      return yield* installationGate.execute(target.instanceId, backup).pipe(
+        Effect.timeout(remaining),
+        Effect.mapError(() => failure),
       );
+    });
+
+    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+      const settings = yield* settingsForFallback;
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
@@ -134,17 +211,9 @@ export const make = Effect.gen(function* () {
             const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
             return (
               (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
-              provider?.enabled === true &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
-              provider.installed &&
-              provider.auth.status !== "unauthenticated" &&
-              provider.status !== "error" &&
-              isProviderAvailable(provider) &&
-              isProviderTextGenerationCapable(provider) &&
-              provider.models.find((candidate) => candidate.slug === model)
-                ?.supportsTextGeneration !== false &&
               (operation !== "generateReviewGuide" || investigates(instanceId)) &&
-              !exhaustedUsageWindow(provider, now, model)
+              eligible(provider, model, now)
             );
           },
           { defaultModelSelection: settings.defaultModelSelection },
@@ -166,12 +235,17 @@ export const make = Effect.gen(function* () {
           "No text generation provider is available. Enable a provider that can generate text in Settings → Providers.",
       });
     }
-    return yield* installationGate.execute(
+    const primary = installationGate.execute(
       selection.instanceId,
       resolveInstance(registry, operation, selection.instanceId).pipe(
         Effect.flatMap((service) => invoke(service, selection)),
       ),
     );
+    if (!naming) return yield* primary;
+    const result = yield* Effect.result(primary);
+    if (result._tag === "Success") return result.success;
+    if (!result.failure.usageLimit) return yield* result.failure;
+    return yield* tryThreadModel(result.failure);
   });
   return TextGeneration.of({
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
@@ -205,10 +279,25 @@ export const make = Effect.gen(function* () {
         "generateBranchName",
         input.modelSelection,
         input.projectId,
-        (service, modelSelection) =>
+        (service, modelSelection, backupMessage) =>
           Deferred.succeed(admitted, undefined).pipe(
-            Effect.andThen(service.generateBranchName({ ...input, modelSelection })),
+            Effect.andThen(
+              service.generateBranchName(
+                backupMessage
+                  ? {
+                      cwd: input.cwd,
+                      message: backupMessage,
+                      modelSelection,
+                      naming: input.naming,
+                      responseTimeout: input.responseTimeout,
+                    }
+                  : { ...input, modelSelection },
+              ),
+            ),
           ),
+        input.naming?.mode === "custom"
+          ? { ...input, instructions: input.naming.instructions }
+          : input,
       ).pipe(Effect.raceFirst(admissionTimeout));
     }),
     generateReviewGuide: Effect.fn("TextGeneration.generateReviewGuide")(function (input) {
@@ -235,8 +324,15 @@ export const make = Effect.gen(function* () {
         "generateThreadTitle",
         input.modelSelection,
         input.projectId,
-        (textGeneration, modelSelection) =>
+        (textGeneration, modelSelection, backupMessage) =>
           Effect.gen(function* () {
+            // Fetched issue bodies and other threads’ history can be private to the primary.
+            if (backupMessage)
+              return yield* textGeneration.generateThreadTitle({
+                cwd: input.cwd,
+                message: backupMessage,
+                modelSelection,
+              });
             const linkedContext =
               input.linkedContext ??
               (yield* ThreadTitleLinks.resolveThreadTitleLinks(input).pipe(
@@ -251,6 +347,7 @@ export const make = Effect.gen(function* () {
               modelSelection,
             });
           }),
+        input,
       );
     }),
   });

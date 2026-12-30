@@ -19,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
+import { RequireExactModel } from "@t3tools/provider-core/server/textGenerationOperations";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -33,6 +34,7 @@ const layerCodexTextGenerationTest = ServerConfig.ServerConfig.layerTest(process
 
 interface FakeCodexInput {
   output: string;
+  failure?: string;
   lifecyclePort?: number;
   requireArg?: string;
   forbidArg?: string;
@@ -55,6 +57,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
     requireDaybreakOff: input.requireDaybreakOff ?? false,
     cliProbeVersion: input.cliProbeVersion === undefined ? "0.174.0" : input.cliProbeVersion,
     output: input.output,
+    failure: input.failure,
   });
   return Effect.gen(function* () {
     const path = yield* Path.Path;
@@ -104,6 +107,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         '  process.stderr.write(message + "\\n");',
         "  process.exit(code);",
         "}",
+        "if (check.failure) fail(check.failure, 1);",
         "// Like Codex: a later mcp_servers={...} override replaces servers earlier -c flags defined.",
         "const servers = new Map();",
         "for (let index = 0; index < args.length; index += 1) {",
@@ -220,6 +224,7 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
       defaultModel: "gpt-6-astra",
       expected: "gpt-6-astra",
     },
+    { selectedModel: "gpt-6-luna", models: ["openai.gpt-6-luna"], expected: "openai.gpt-6-luna" },
     { selectedModel: "gpt-6-luna", models: [], expected: "gpt-6-luna" },
   ])(
     "dispatches $expected for $selectedModel from $models",
@@ -233,14 +238,46 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
         },
         (textGeneration) =>
           Effect.gen(function* () {
-            const result = yield* textGeneration.generateThreadTitle({
+            const generate = textGeneration.generateThreadTitle({
               cwd: process.cwd(),
               message: "Describe this change",
               modelSelection: createModelSelection(ProviderInstanceId.make("codex"), selectedModel),
             });
-            expect(result.title).toBe("Live title");
+            expect((yield* generate).title).toBe("Live title");
+            if (expected !== selectedModel) {
+              const failure = yield* generate.pipe(
+                Effect.provideService(RequireExactModel, true),
+                Effect.flip,
+              );
+              expect(failure.detail).toBe("The thread model is unavailable.");
+            }
           }),
       ),
+  );
+
+  it.effect.each([
+    ["ERROR: You’ve hit your usage limit. Try again later.", true],
+    [
+      'ERROR: unexpected status 429 Too Many Requests: {"error":{"code":"subscription_sharing_usage_limit_exceeded"}}',
+      true,
+    ],
+    [
+      "user\nQuota exceeded\nERROR: exceeded retry limit, last status: 429 Too Many Requests",
+      false,
+    ],
+  ] as const)("classifies the final Codex diagnostic: %s", ([failure, expected]) =>
+    withFakeCodexEnv({ output: "", failure }, (textGeneration) =>
+      Effect.gen(function* () {
+        const error = yield* Effect.flip(
+          textGeneration.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Name this thread",
+            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+          }),
+        );
+        expect(error.usageLimit).toBe(expected);
+      }),
+    ),
   );
 
   it.effect("preserves custom PR instructions while allowing checkout inspection", () =>

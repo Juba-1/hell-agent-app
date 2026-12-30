@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { TextGenerationError } from "@t3tools/contracts/git";
 import { DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -52,13 +53,19 @@ const makeTestOrchestrationAdapter = (instanceId: ProviderInstanceId, driver: Pr
 
 const makeRecordingTextGeneration = (
   calls: ModelSelection[],
-  replyJson: string,
+  reply: string | TextGenerationError,
   options: { readonly investigatesCheckout?: boolean } = {},
 ) => {
   const runner: TextGenerationOperations.Runner = (request) =>
     Effect.sync(() => {
       calls.push(request.modelSelection);
-    }).pipe(Effect.andThen(TextGenerationOperations.decodeJsonReply(request, "Test", replyJson)));
+    }).pipe(
+      Effect.andThen(
+        typeof reply === "string"
+          ? TextGenerationOperations.decodeJsonReply(request, "Test", reply)
+          : Effect.fail(reply),
+      ),
+    );
   return TextGenerationOperations.fromRunner(
     "Test",
     options.investigatesCheckout === false
@@ -102,6 +109,8 @@ const PREFLIGHT_PRIMARY_STATES = [
   "disabled",
   "disabled, thread default model cannot generate text",
   "disabled, fallback disabled for project",
+  "sharing limit",
+  "ambiguous throttle",
 ] as const;
 
 it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (primaryState) =>
@@ -109,18 +118,23 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
     const primary = ProviderInstanceId.make("codex");
     const fallback = ProviderInstanceId.make("claude_work");
     const projectId = ProjectId.make("project-a");
+    const refusal = primaryState === "sharing limit" || primaryState === "ambiguous throttle";
     const selection = {
       instanceId: primary,
       model: "chat-model",
       options: [{ id: "effort", value: "high" }],
     };
+    const threadModelSelection = { instanceId: fallback, model: "work/naming-model" };
     const threadDefault = {
       instanceId: fallback,
       model: "z-ai/glm-5.3-flash",
       options: [{ id: "thinking", value: false }],
     };
     const calls: ModelSelection[] = [];
-    const instances: ProviderInstance[] = [primary, fallback].map((instanceId) => {
+    const ids = refusal
+      ? [primary, ProviderInstanceId.make("claudeAgent"), fallback]
+      : [primary, fallback];
+    const instances: ProviderInstance[] = ids.map((instanceId) => {
       const driver = ProviderDriverKind.make(instanceId === primary ? "codex" : "claudeAgent");
       const snapshot: ServerProvider = {
         instanceId,
@@ -176,7 +190,13 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         orchestrationAdapter: makeTestOrchestrationAdapter(instanceId, driver),
         textGeneration: makeRecordingTextGeneration(
           calls,
-          JSON.stringify({ title: "Generated title" }),
+          instanceId === primary && refusal
+            ? new TextGenerationError({
+                operation: "generateThreadTitle",
+                detail: "Usage limit reached.",
+                usageLimit: primaryState === "sharing limit",
+              })
+            : JSON.stringify({ title: "Generated title" }),
         ),
       };
     });
@@ -215,21 +235,42 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         ).pipe(Layer.provideMerge(settingsLayer)),
       ),
     );
-    const generated = yield* service
-      .generateThreadTitle({
-        cwd: "/tmp",
-        message: "hello",
-        linkedContext: "",
-        modelSelection:
-          primaryState === "disabled, thread default model cannot generate text"
-            ? threadDefault
-            : selection,
-        projectId,
-      })
-      .pipe(Effect.exit);
+    const generate = service.generateThreadTitle({
+      threadModelSelection: Effect.succeed(threadModelSelection),
+      cwd: "/tmp",
+      message: "hello",
+      linkedContext: "",
+      modelSelection:
+        primaryState === "disabled, thread default model cannot generate text"
+          ? threadDefault
+          : selection,
+      projectId,
+    });
+    const generated = yield* Effect.exit(generate);
     if (primaryState === "disabled, fallback disabled for project") {
       expect(Exit.isFailure(generated)).toBe(true);
       expect(calls).toEqual([]);
+      return;
+    }
+    if (refusal) {
+      const switches = primaryState === "sharing limit";
+      expect(Exit.isSuccess(generated)).toBe(switches);
+      expect(calls).toEqual(switches ? [selection, threadModelSelection] : [selection]);
+      const noCaption =
+        "Ultrathink:\n![img](t3-context://v1/image/img) [file](t3-context://v1/file/file)";
+      const chips = yield* service
+        .generateThreadTitle({
+          cwd: "/tmp",
+          message: noCaption,
+          modelSelection: selection,
+          threadModelSelection: Effect.succeed(threadModelSelection),
+          projectId,
+        })
+        .pipe(Effect.exit);
+      expect(Exit.isFailure(chips)).toBe(true);
+      expect(calls).toEqual(
+        switches ? [selection, threadModelSelection, selection] : [selection, selection],
+      );
       return;
     }
     expect(generated).toEqual(Exit.succeed({ title: "Generated title" }));
