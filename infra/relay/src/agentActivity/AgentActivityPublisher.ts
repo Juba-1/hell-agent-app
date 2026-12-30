@@ -71,6 +71,7 @@ export class AgentActivityPublisher extends Context.Service<
       readonly proofJti: string;
     }) => Effect.Effect<RelayPublishResponse, AgentActivityPublishError>;
     readonly replayForLiveActivityRegistration: (input: {
+      readonly registeredAt: DateTime.DateTime;
       readonly userId: string;
       readonly deviceId: string;
     }) => Effect.Effect<RelayDeliveryResult | null, AgentActivityPublishError>;
@@ -144,16 +145,12 @@ const make = Effect.gen(function* () {
       if (target.platform === "android") {
         return yield* fcmDeliveries.enqueue({ target, state: null, replay: true });
       }
-      const now = yield* DateTime.now;
-      const aggregate = makeAggregateState({
-        activeStates,
-        terminalState: null,
-        nowMs: now.epochMilliseconds,
-      });
+      const nowMs = input.registeredAt.epochMilliseconds;
+      const aggregate = makeAggregateState({ activeStates, terminalState: null, nowMs });
       return yield* apnsDeliveries.sendForTarget({
         target,
         aggregate,
-        nowMs: now.epochMilliseconds,
+        nowMs,
         replay: true,
       });
     }),
@@ -170,11 +167,12 @@ const make = Effect.gen(function* () {
         Object.entries(Arr.groupBy(idleTargets, (target) => target.user_id)),
         ([userId, candidates]) =>
           Effect.gen(function* () {
+            const nowMs = Date.parse(candidates[0].selected_at);
             const activeStates = yield* rows.listForUser({ userId });
             const aggregate = makeAggregateState({
               activeStates,
               terminalState: null,
-              nowMs: now.epochMilliseconds,
+              nowMs,
             });
             if (aggregate !== null) return;
             const targets = yield* liveActivities.listTargets({ userId });
@@ -186,7 +184,7 @@ const make = Effect.gen(function* () {
                   .sendForTarget({
                     target,
                     aggregate: null,
-                    nowMs: now.epochMilliseconds,
+                    nowMs,
                     replay: true,
                   })
                   .pipe(
@@ -216,8 +214,16 @@ const make = Effect.gen(function* () {
         "relay.thread_id": input.threadId,
         "relay.agent_activity.phase": input.state?.phase ?? "deleted",
       });
+      const now = yield* DateTime.now;
+      // Bound a fast host's heartbeat once. Clamping it on every delivery lets an unrelated
+      // thread advance the deadline without any new work.
+      const state =
+        (input.state?.phase === "running" || input.state?.phase === "starting") &&
+        Date.parse(input.state.updatedAt) > now.epochMilliseconds
+          ? { ...input.state, updatedAt: DateTime.formatIso(now) }
+          : input.state;
       // Retain terminal rows until cron pruning so completed threads remain visible alongside active ones.
-      const applied = yield* rows.write(input);
+      const applied = yield* rows.write({ ...input, state });
       if (!applied) {
         return yield* new AgentActivityPublishReplayed({
           environmentId: input.environmentId,
@@ -229,14 +235,13 @@ const make = Effect.gen(function* () {
         environmentId: input.environmentId,
         environmentPublicKey: input.environmentPublicKey,
       });
-      const now = yield* DateTime.now;
       const deliveriesByUser = yield* Effect.forEach(
         deliveryTargets,
         ({ deliveryUser, targets }) =>
           publishForDeliveryUser({
             deliveryUser,
             targets,
-            state: input.state,
+            state,
             nowMs: now.epochMilliseconds,
           }),
         { concurrency: 4 },
