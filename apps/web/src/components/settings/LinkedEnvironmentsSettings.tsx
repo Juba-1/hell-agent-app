@@ -4,7 +4,11 @@ import {
   linkBatchFailureLabel,
   linkWithMintedCode,
 } from "@t3tools/client-runtime/link-batch";
-import { linkFormTarget, peerLinkStatusText } from "@t3tools/client-runtime/link-form";
+import {
+  linkFormTarget,
+  peerLinkStatusText,
+  typedAddressProblem,
+} from "@t3tools/client-runtime/link-form";
 import {
   ANOTHER_ADDRESS,
   type LinkPairingInput,
@@ -46,6 +50,7 @@ import {
   usePreparedConnection,
 } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { ConnectionStatusDot } from "../ConnectionStatusDot";
 import { Button } from "../ui/button";
@@ -348,6 +353,10 @@ export function LinkEnvironmentDialog({
     reportFailure: false,
     reportDefect: false,
   });
+  const readLinks = useAtomQueryRunner(peerLinkEnvironment.list, {
+    reportFailure: false,
+    refresh: true,
+  });
   // Machines that would not give a code through a link, so the dialog asks for one instead.
   const [throughFailed, setThroughFailed] = useState<ReadonlySet<EnvironmentId>>(new Set());
   const [alsoLinkBack, setAlsoLinkBack] = useState(false);
@@ -366,6 +375,7 @@ export function LinkEnvironmentDialog({
   const prepared = usePreparedConnection(targetId);
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
   const mintDenied = useEnvironmentScopeDenied(targetId, AuthAccessWriteScope);
+  const expected = machine ?? prefilledExpected;
   const pairingCode = pasted.key === targetKey ? pasted.code : "";
   const failedHere = targetId !== null && mintFailed.has(targetId);
   const pairingInput = {
@@ -470,6 +480,24 @@ export function LinkEnvironmentDialog({
     failureToast(gt`Could not link the environment`, linkRequestFailureMessage(minted.failure, m));
     return null;
   };
+  // Links made elsewhere are not pushed, so this asks again. Settles to whether linking may go on.
+  const typedAddressMayLink = async (target: NonNullable<typeof machine>, url: string) => {
+    const links = await readLinks({ environmentId, input: {} });
+    if (links._tag === "Failure") {
+      if (!isAtomCommandInterrupted(links)) {
+        linkFailureToast(
+          gt`Could not link the environment`,
+          squashAtomCommandFailure(links),
+          atomCommandFailureMessage(links, await getMessages()),
+        );
+      }
+      return false;
+    }
+    const problem = typedAddressProblem(links.value.links, target, url, m);
+    if (problem === null) return true;
+    failureToast(gt`Could not link the environment`, problem);
+    return false;
+  };
   const submit = async () => {
     const [url, ...alternateUrls] =
       machine !== null && !needsAddress
@@ -480,6 +508,16 @@ export function LinkEnvironmentDialog({
     if (inFlight.current || !ready || url === undefined) return;
     inFlight.current = true;
     setBusy(true);
+    if (
+      machine !== null &&
+      needsAddress &&
+      through === null &&
+      !(await typedAddressMayLink(machine, url))
+    ) {
+      inFlight.current = false;
+      setBusy(false);
+      return;
+    }
     const throughInput =
       through === null
         ? null
@@ -500,16 +538,12 @@ export function LinkEnvironmentDialog({
               input: {
                 url,
                 ...(alternateUrls.length > 0 ? { alternateUrls } : {}),
-                // A typed address links alone: only this app's own addresses, or the machine the
-                // dialog opened for at its address, name a machine.
-                ...(machine !== null && !needsAddress
-                  ? { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }
-                  : prefilledExpected !== null
-                    ? {
-                        expectedEnvironmentId: prefilledExpected.environmentId,
-                        expectedLabel: prefilledExpected.label,
-                      }
-                    : {}),
+                ...(expected === null
+                  ? {}
+                  : {
+                      expectedEnvironmentId: expected.environmentId,
+                      expectedLabel: expected.label,
+                    }),
                 pairingCode: code,
                 access,
               },
