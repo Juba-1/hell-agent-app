@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
@@ -161,18 +162,41 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
       const fs = yield* FileSystem.FileSystem;
       const isRoot = (yield* HostProcess.UserId) === 0;
       const env = yield* HostProcess.Environment;
+      const viaSudo = isRoot && (env.SUDO_USER ?? "root") !== "root";
+      // Root, unless sudo came from another user, is likely the server's own account.
+      const rootWarning =
+        isRoot && !viaSudo && !PreviewBrowserHost.sandboxDisabled(env)
+          ? new PreviewBrowserHost.PreviewBrowserRootError().message
+          : undefined;
+      const configured = PreviewBrowserHost.configuredBrowser(env);
+      if (configured) {
+        // Never run a user's configured executable through sudo.
+        if (viaSudo) {
+          return yield* Console.log(
+            "Run `t3 browser setup` as the server user to check T3CODE_BROWSER_PATH.",
+          );
+        }
+        if (rootWarning) return yield* Console.log(rootWarning);
+        const executable = yield* PreviewBrowserHost.resolveExecutable(configured);
+        const libraries = yield* PreviewBrowserHost.missingLibraries(executable);
+        if (libraries.length > 0) {
+          return yield* new PreviewBrowserHost.PreviewBrowserLibrariesError({
+            setupCommand: null,
+            libraries,
+          });
+        }
+        return yield* Console.log(
+          (yield* fontAvailable)
+            ? "The configured browser runs and system fonts are available. This check does not test the sandbox."
+            : "Install fontconfig and system fonts on the host, then run this again.",
+        );
+      }
       const baseDirPath = yield* setupBaseDir(baseDir);
       // sudo resets the environment, so a chosen home has to be on the command line.
       const setupCommand = yield* resolveRootCliCommand(
         PreviewBrowserHost.SETUP_SUBCOMMAND,
         Option.isSome(baseDir) || env.T3CODE_HOME !== undefined ? ["--base-dir", baseDirPath] : [],
       );
-      // Root, unless sudo came from another user, is likely the server's own account.
-      const rootWarning =
-        isRoot && (env.SUDO_USER ?? "root") === "root" && !PreviewBrowserHost.sandboxDisabled(env)
-          ? new PreviewBrowserHost.PreviewBrowserRootError().message
-          : undefined;
-
       const restricted = yield* PreviewBrowserHost.usernsRestricted;
       // The kernel can lack a profile that is on disk, as on a host restored from an image,
       // and only root can read the loaded list, so root reloads it on every run.
@@ -182,13 +206,18 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
           ? `\nIf the browser still reports a blocked sandbox, the AppArmor profile at ${PreviewBrowserHost.APPARMOR_PROFILE_PATH} is not loaded. To load it, run:\n\n  ${setupCommand}\n`
           : "";
       const browser = yield* installedBrowser(baseDirPath);
-      const missing = Option.isSome(browser)
-        ? yield* PreviewBrowserHost.missingLibraries(browser.value)
-        : [];
+      const probe = yield* Effect.result(
+        Option.isSome(browser)
+          ? PreviewBrowserHost.missingLibraries(browser.value)
+          : Effect.succeed([]),
+      );
+      // A broken download must not prevent installing the sandbox profile or fonts.
+      const missing = Result.isSuccess(probe) ? probe.success : [];
       const needsFonts = !(yield* fontAvailable);
       const hasApt = yield* fs.exists("/usr/bin/apt-get").pipe(Effect.orElseSucceed(() => false));
 
       if (!needsProfile && missing.length === 0 && !needsFonts) {
+        if (Result.isFailure(probe)) return yield* probe.failure;
         return yield* Console.log(
           rootWarning ??
             (Option.isSome(browser)
@@ -258,6 +287,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
             "T3's browser needs fontconfig and system fonts. Install them with your package manager, then run this again.",
           );
         }
+        if (Result.isFailure(probe)) return yield* probe.failure;
         return;
       }
       if (missing.length > 0 || needsFonts) {
@@ -297,6 +327,7 @@ const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe
         );
       }
 
+      if (Result.isFailure(probe)) return yield* probe.failure;
       yield* Console.log(rootWarning ?? "This host is ready for T3's browser.");
     }),
   ),

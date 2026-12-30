@@ -38,8 +38,13 @@ const notFound = (method: string, path: string) =>
 const runSetupAsRoot = (input: {
   readonly profile: string | undefined;
   readonly missingAudioLibrary?: boolean;
+  readonly browserPath?: string;
 }) => {
-  const environment = { SUDO_USER: "me", LC_ALL: "fr_FR.UTF-8" };
+  const environment = {
+    SUDO_USER: "me",
+    LC_ALL: "fr_FR.UTF-8",
+    T3CODE_BROWSER_PATH: input.browserPath,
+  };
   const files = new Map([
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
     [BROWSER, ""],
@@ -89,10 +94,13 @@ const runSetupAsRoot = (input: {
           .map((pkg) => `${pkg}:\n  ${field} ${pkg === "libasound2" ? "1.2.8-1" : "(none)"}\n`)
           .join("");
       }
+      const code = ChildProcessSpawner.ExitCode(
+        name === BROWSER && input.missingAudioLibrary ? 127 : 0,
+      );
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+        exitCode: Effect.succeed(code),
+        exitStatus: Effect.succeed({ _tag: "Exited", code }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -113,6 +121,7 @@ const runSetupAsRoot = (input: {
     ]);
     return {
       output: (yield* TestConsole.logLines).join("\n"),
+      commands,
       profile: files.get(PreviewBrowserHost.APPARMOR_PROFILE_PATH),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
       aptCacheCalls: commands.filter((command) => command.startsWith("apt-cache ")),
@@ -140,6 +149,14 @@ const runSetupAsRoot = (input: {
 };
 
 const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
+
+it.effect("does not run a host browser or install a managed profile through sudo", () =>
+  Effect.gen(function* () {
+    const result = yield* runSetupAsRoot({ profile: undefined, browserPath: "/opt/chromium" });
+    expect(result.commands).toEqual([]);
+    expect(result.profile).toBeUndefined();
+  }),
+);
 
 it.effect.each([
   {

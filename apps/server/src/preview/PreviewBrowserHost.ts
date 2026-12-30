@@ -1,7 +1,10 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -14,8 +17,42 @@ const ROOT_SANDBOX_SIGNATURE = "Running as root without --no-sandbox";
 export const sandboxDisabled = (env: Readonly<Record<string, string | undefined>>) =>
   env.T3CODE_SERVER_BROWSER_SANDBOX === "0";
 
+/** A browser the host supplies. T3 neither downloads one nor manages this one's sandbox or libraries. */
+export const configuredBrowser = (env: Readonly<Record<string, string | undefined>>) =>
+  env.T3CODE_BROWSER_PATH?.trim() || undefined;
+
+export class PreviewBrowserPathError extends Schema.TaggedError<PreviewBrowserPathError>()(
+  "PreviewBrowserPathError",
+  {},
+) {
+  override get message(): string {
+    return "T3CODE_BROWSER_PATH must be an absolute path to an executable file.";
+  }
+}
+
+class PreviewBrowserUnusableError extends Schema.TaggedError<PreviewBrowserUnusableError>()(
+  "PreviewBrowserUnusableError",
+  { cause: Schema.optional(Schema.Defect()) },
+) {
+  override get message(): string {
+    return "This host cannot run the browser. Set T3CODE_BROWSER_PATH to a working Chromium-compatible executable and restart T3.";
+  }
+}
+
+export const resolveExecutable = Effect.fn("PreviewBrowserHost.resolveExecutable")(function* (
+  configured: string,
+) {
+  const path = yield* Path.Path;
+  const executable = path.isAbsolute(configured) ? yield* resolveCommandPath(configured) : null;
+  if (executable === null) {
+    return yield* new PreviewBrowserPathError();
+  }
+  return executable;
+});
+
 /** Set on Ubuntu 23.10+: unprivileged user namespaces need an AppArmor profile. */
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
 export const APPARMOR_PROFILE_PATH = "/etc/apparmor.d/t3-chrome-headless-shell";
 
 /** Match Ubuntu's Chrome profile; unconfined adds nothing beyond userns. */
@@ -53,18 +90,24 @@ export const DEBIAN_PACKAGES: ReadonlyArray<ReadonlyArray<string>> = [
 
 export class PreviewBrowserSandboxError extends Schema.TaggedError<PreviewBrowserSandboxError>()(
   "PreviewBrowserSandboxError",
-  { setupCommand: Schema.String },
+  { setupCommand: Schema.NullOr(Schema.String) },
 ) {
   override get message(): string {
+    if (!this.setupCommand) {
+      return "The configured browser could not start its sandbox. Check its sandbox policy on the host.";
+    }
     return `This host blocks the sandbox T3's browser runs in (AppArmor on Ubuntu 23.10+). Run \`${this.setupCommand}\` on the host once to allow it, then try again.`;
   }
 }
 
 export class PreviewBrowserLibrariesError extends Schema.TaggedError<PreviewBrowserLibrariesError>()(
   "PreviewBrowserLibrariesError",
-  { setupCommand: Schema.String, libraries: Schema.Array(Schema.String) },
+  { setupCommand: Schema.NullOr(Schema.String), libraries: Schema.Array(Schema.String) },
 ) {
   override get message(): string {
+    if (!this.setupCommand) {
+      return `The configured browser is missing ${this.libraries.join(", ")}. Install them on the host.`;
+    }
     return `This host is missing libraries T3's browser needs (${this.libraries.join(", ")}). Run \`${this.setupCommand}\` on the host to install them, then try again.`;
   }
 }
@@ -79,10 +122,13 @@ export class PreviewBrowserRootError extends Schema.TaggedError<PreviewBrowserRo
   }
 }
 
-export type PreviewBrowserHostError =
-  | PreviewBrowserSandboxError
-  | PreviewBrowserLibrariesError
-  | PreviewBrowserRootError;
+export const PreviewBrowserHostError = Schema.Union([
+  PreviewBrowserPathError,
+  PreviewBrowserSandboxError,
+  PreviewBrowserLibrariesError,
+  PreviewBrowserRootError,
+]);
+export type PreviewBrowserHostError = typeof PreviewBrowserHostError.Type;
 
 const MISSING_LIBRARY = /^\s*(\S+) => not found$/gm;
 const LOADER_ERROR = /error while loading shared libraries: ([^:\s]+)/;
@@ -93,8 +139,10 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
     readonly output: string;
     readonly setupCommand: string;
   }) {
-    const { setupCommand } = input;
     if (input.output.includes(ROOT_SANDBOX_SIGNATURE)) return new PreviewBrowserRootError();
+    const setupCommand = configuredBrowser(yield* HostProcess.Environment)
+      ? null
+      : input.setupCommand;
     if (input.output.includes(NO_SANDBOX_SIGNATURE)) {
       // Playwright reports Chrome's refusal to sandbox as root as a sandbox failure too.
       return (yield* HostProcess.UserId) === 0
@@ -102,30 +150,61 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
         : new PreviewBrowserSandboxError({ setupCommand });
     }
     if ((yield* HostProcess.Platform) !== "linux") return undefined;
-    const libraries = yield* missingLibraries(input.executable);
+    const libraries = yield* missingLibraries(input.executable).pipe(
+      Effect.orElseSucceed(() => []),
+    );
     return libraries.length === 0
       ? undefined
       : new PreviewBrowserLibrariesError({ setupCommand, libraries });
   },
 );
 
+const probeVersion = Effect.fn("PreviewBrowserHost.probeVersion")(
+  function* (executable: string) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const child = yield* spawner.spawn(
+      ChildProcess.make(executable, ["--version"], { stdin: "ignore", forceKillAfter: "1 second" }),
+    );
+    return yield* Effect.all(
+      [child.all.pipe(Stream.decodeText(), Stream.mkString), child.exitCode],
+      { concurrency: 2 },
+    );
+  },
+  Effect.scoped,
+  Effect.timeout("5 seconds"),
+  Effect.mapError((cause) => new PreviewBrowserUnusableError({ cause })),
+);
+
+export const browserVersion = Effect.fn("PreviewBrowserHost.browserVersion")(
+  function* (executable: string) {
+    // Windows Chrome can open a window instead of printing its version.
+    if ((yield* HostProcess.Platform) === "win32") return undefined;
+    const [output, exitCode] = yield* probeVersion(executable);
+    return exitCode === 0
+      ? output.match(
+          /^(?:Google Chrome(?: for Testing)?|Chromium|HeadlessChrome) (\d+\.\d+\.\d+\.\d+)\b/m,
+        )?.[1]
+      : undefined;
+  },
+  Effect.orElseSucceed(() => undefined),
+);
+
 /** Detect missing libraries with --version; ldd can report misses that NixOS nix-ld provides. */
 export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")(function* (
   executable: string,
 ) {
+  const [output, exitCode] = yield* probeVersion(executable);
+  if (exitCode === 0) return [];
+  const loaderError = LOADER_ERROR.exec(output)?.[1];
+  if (loaderError === undefined) return yield* new PreviewBrowserUnusableError({});
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const run = (command: string, args: ReadonlyArray<string>) =>
-    spawner
-      .string(ChildProcess.make(command, args, { stdin: "ignore" }), { includeStderr: true })
-      .pipe(
-        Effect.timeout("5 seconds"),
-        Effect.orElseSucceed(() => ""),
-      );
-  const loaderError = LOADER_ERROR.exec(yield* run(executable, ["--version"]))?.[1];
-  if (loaderError === undefined) return [];
-  const listed = [...(yield* run("ldd", [executable])).matchAll(MISSING_LIBRARY)].map(
-    (match) => match[1]!,
-  );
+  const ldd = yield* spawner
+    .string(ChildProcess.make("ldd", [executable], { stdin: "ignore" }), { includeStderr: true })
+    .pipe(
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => ""),
+    );
+  const listed = [...ldd.matchAll(MISSING_LIBRARY)].map((match) => match[1]!);
   return listed.length > 0 ? listed : [loaderError];
 });
 
@@ -140,6 +219,8 @@ export const usernsRestricted = Effect.gen(function* () {
 
 /** A profile on disk can still be unloaded; only a failed launch shows that without root. */
 export const sandboxBlocked = Effect.gen(function* () {
+  // T3's profile only covers the browser it installs.
+  if (configuredBrowser(yield* HostProcess.Environment)) return false;
   if (!(yield* usernsRestricted)) return false;
   const fs = yield* FileSystem.FileSystem;
   return !(yield* fs.exists(APPARMOR_PROFILE_PATH).pipe(Effect.orElseSucceed(() => false)));
