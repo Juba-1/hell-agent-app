@@ -43,6 +43,7 @@ import {
 import {
   CLAUDE_COMPACTION_TITLE,
   claudeCompactionCutPoint,
+  claudeCompactionCutIsThinkingOnly,
   claudeCopyOf,
   claudeCursorInTranscript,
   claudeTranscriptLines,
@@ -17822,6 +17823,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     context.claudeCodeVersion = message.claude_code_version;
                     context.resumesAtThinking =
                       message.claude_code_version !== undefined &&
+                      parseSemver(message.claude_code_version) !== null &&
                       compareSemverVersions(
                         message.claude_code_version,
                         CLAUDE_RESUMES_AT_THINKING_VERSION,
@@ -19409,6 +19411,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             if (source === undefined) return null;
             const cutPoint = claudeCompactionCutPoint(source.entries);
             if (cutPoint === undefined) return null;
+            // Claude Code before 2.1.326, or a CLI whose version is unknown, drops a root reply
+            // made only of thinking when it loads a fork. The tail starts after this cut, so let
+            // normal compaction handle it instead of silently losing that reply.
+            if (
+              !live.resumesAtThinking &&
+              claudeCompactionCutIsThinkingOnly(source.entries, cutPoint)
+            ) {
+              return null;
+            }
             const scope = yield* Effect.scope;
             const prepared = yield* Effect.gen(function* () {
               const { sessionId, keep } = yield* forkInOwnHome(source.path, {
@@ -19554,11 +19565,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 cutPoint: prepared.cutPoint,
               });
             const openSource = yield* readSource(true);
-            if (openSource === undefined || planTail(openSource.entries, true) === undefined) {
+            const openEntries = openSource?.entries;
+            const openTail = openEntries === undefined ? undefined : planTail(openEntries, true);
+            const sourceProcess = yield* Ref.get(queryContext);
+            if (
+              openEntries === undefined ||
+              openTail === undefined ||
+              (!sourceProcess?.resumesAtThinking &&
+                (openTail.retained === undefined ||
+                  claudeCompactionCutIsThinkingOnly(
+                    openTail.entries,
+                    undefined,
+                    openTail.retained,
+                  )))
+            ) {
               return null;
             }
             // Claude can still be writing the turn's last entries; only an exited process is done.
-            const sourceProcess = yield* Ref.get(queryContext);
             if (yield* preparedCompactionBlocked(providerThread)) return null;
             yield* closeLiveQueryForNativeThread(source);
             if (
@@ -19571,9 +19594,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               return null;
             }
             const sourceTranscript = yield* readSource(false);
-            if (sourceTranscript === undefined) return null;
-            const tail = planTail(sourceTranscript.entries);
-            if (tail === undefined) return null;
+            const sourceEntries = sourceTranscript?.entries;
+            if (sourceEntries === undefined) return null;
+            const tail = planTail(sourceEntries);
+            if (
+              tail === undefined ||
+              (!sourceProcess?.resumesAtThinking &&
+                (tail.retained === undefined ||
+                  claudeCompactionCutIsThinkingOnly(tail.entries, undefined, tail.retained)))
+            )
+              return null;
             const uuids = yield* Effect.forEach(Array.from({ length: tail.size }), () =>
               random.uuidV4(),
             );

@@ -131,6 +131,7 @@ import {
 } from "./ClaudeQueryFake.ts";
 import {
   claudeCompactionCutPoint,
+  claudeCompactionCutIsThinkingOnly,
   claudePreparedCompactionTail,
   CLAUDE_COMPACTION_TITLE,
   isUnusedClaudeCompaction,
@@ -3693,6 +3694,674 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
     assert.isFalse(isUnused(copy(inherited, enqueue(notification), enqueue("/compact")), "s1"));
   });
 
+  it("resolves preserved segments through parent links", () => {
+    const assistant = (
+      uuid: string,
+      parentUuid: string,
+      id: string,
+      content: ReadonlyArray<object>,
+    ) => ({
+      type: "assistant",
+      uuid,
+      parentUuid,
+      isSidechain: false,
+      message: { id, content, stop_reason: "end_turn" },
+    });
+    const entries = [
+      { type: "user", uuid: "head", parentUuid: null, message: { content: "head" } },
+      assistant("obsolete", "head", "obsolete", [{ type: "thinking", thinking: "old" }]),
+      assistant("tail", "head", "tail", [{ type: "text", text: "kept" }]),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "boundary",
+        parentUuid: "head",
+        compactMetadata: {
+          preservedSegment: { headUuid: "head", tailUuid: "tail" },
+        },
+      },
+      {
+        type: "user",
+        uuid: "summary",
+        parentUuid: "boundary",
+        isCompactSummary: true,
+        message: { content: "summary" },
+      },
+      { type: "user", uuid: "cut-user", parentUuid: "summary", message: { content: "cut" } },
+      assistant("cut", "cut-user", "cut", [{ type: "text", text: "done" }]),
+    ];
+    assert.isFalse(claudeCompactionCutIsThinkingOnly(entries, "cut"));
+
+    const missing = entries.map((entry) =>
+      entry.uuid === "boundary"
+        ? {
+            ...entry,
+            compactMetadata: { preservedSegment: { headUuid: "head", tailUuid: "missing" } },
+          }
+        : entry,
+    );
+    assert.isTrue(claudeCompactionCutIsThinkingOnly(missing, "cut"));
+
+    const cycle = entries.map((entry) =>
+      entry.uuid === "tail" ? { ...entry, parentUuid: "tail" } : entry,
+    );
+    assert.isTrue(claudeCompactionCutIsThinkingOnly(cycle, "cut"));
+  });
+
+  it("keeps same-reply preserved snapshots without loading rewound siblings", () => {
+    const assistant = (
+      uuid: string,
+      parentUuid: string,
+      id: string,
+      content: ReadonlyArray<object>,
+    ) => ({
+      type: "assistant",
+      uuid,
+      parentUuid,
+      isSidechain: false,
+      message: { id, content, stop_reason: "end_turn" },
+    });
+    const rows = [
+      { type: "user", uuid: "old-user", parentUuid: null, message: { content: "old" } },
+      assistant("old-text", "old-user", "msg-preserved", [{ type: "text", text: "kept" }]),
+      assistant("old-thinking", "old-user", "msg-preserved", [
+        { type: "thinking", thinking: "kept" },
+      ]),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "old-boundary",
+        parentUuid: "old-thinking",
+        compactMetadata: { preservedMessages: { uuids: ["old-thinking"] } },
+      },
+      {
+        type: "user",
+        uuid: "old-summary",
+        parentUuid: "old-boundary",
+        isCompactSummary: true,
+        message: { content: "summary" },
+      },
+      {
+        type: "user",
+        uuid: "current-user",
+        parentUuid: "old-summary",
+        message: { content: "now" },
+      },
+      assistant("current-answer", "current-user", "msg-current", [{ type: "text", text: "done" }]),
+    ];
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(rows, "current-answer"),
+      "a text sibling sharing the preserved reply's parent keeps it eligible",
+    );
+
+    const rewound = rows.map((entry) =>
+      entry.uuid === "old-text" ? { ...entry, parentUuid: "rewound-parent" } : entry,
+    );
+    // This helper intentionally differs from SDK loading. Its active-chain parent check excludes
+    // rewound same-ID snapshots, which is the conservative safety boundary we intend to preserve.
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(rewound, "current-answer"),
+      "a same-id snapshot on another parent remains excluded",
+    );
+
+    const source = readClaudeTranscriptText(
+      [
+        {
+          type: "user",
+          uuid: "source-user",
+          parentUuid: null,
+          sessionId: "source",
+          message: { content: "prompt" },
+        },
+        {
+          type: "assistant",
+          uuid: "cut",
+          parentUuid: "source-user",
+          sessionId: "source",
+          message: { content: [{ type: "text", text: "cut" }], stop_reason: "end_turn" },
+        },
+        {
+          type: "assistant",
+          uuid: "source-tail",
+          parentUuid: "cut",
+          sessionId: "source",
+          message: { content: [{ type: "text", text: "tail" }], stop_reason: "end_turn" },
+        },
+      ]
+        .map((entry) => encodeJsonString(entry))
+        .join("\n"),
+    ).entries;
+    const copy = [
+      {
+        type: "user",
+        uuid: "copy-root",
+        parentUuid: null,
+        sessionId: "copy",
+        message: { content: "prompt" },
+      },
+      {
+        type: "assistant",
+        uuid: "copy-text",
+        parentUuid: "copy-root",
+        sessionId: "copy",
+        message: {
+          id: "msg-retained",
+          content: [{ type: "text", text: "retained" }],
+          stop_reason: "end_turn",
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "copy-thinking",
+        parentUuid: "copy-root",
+        sessionId: "copy",
+        message: {
+          id: "msg-retained",
+          content: [{ type: "thinking", thinking: "retained" }],
+          stop_reason: "end_turn",
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "copy-rewound",
+        parentUuid: "other-parent",
+        sessionId: "copy",
+        message: {
+          id: "msg-retained",
+          content: [{ type: "text", text: "rewound" }],
+          stop_reason: "end_turn",
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "copy-cut",
+        parentUuid: "copy-root",
+        sessionId: "copy",
+        forkedFrom: { messageUuid: "cut" },
+        message: { content: [{ type: "text", text: "cut" }], stop_reason: "end_turn" },
+      },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "copy-boundary",
+        parentUuid: "copy-cut",
+        sessionId: "copy",
+        compactMetadata: { preservedMessages: { uuids: ["copy-thinking"] } },
+      },
+      {
+        type: "user",
+        uuid: "copy-summary",
+        parentUuid: "copy-boundary",
+        sessionId: "copy",
+        isCompactSummary: true,
+        message: { content: "summary" },
+      },
+    ];
+    const prepared = claudePreparedCompactionTail({
+      source,
+      copy,
+      sourceSessionId: "source",
+      copySessionId: "copy",
+      cutPoint: "cut",
+    });
+    assert.deepEqual(
+      prepared?.retained?.map((entry) => ("uuid" in entry ? entry.uuid : undefined)),
+      ["copy-text", "copy-thinking", "source-tail"],
+      "prepared retention includes only same-parent snapshots",
+    );
+  });
+
+  it.effect.each([
+    {
+      name: "unknown",
+      version: undefined,
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "malformed unknown",
+      version: "unknown",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "malformed dev",
+      version: "dev",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "older",
+      version: "2.1.325",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "older unresolved preserved metadata",
+      version: "2.1.325",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "missing-ids",
+    },
+    {
+      name: "older unresolved disk UUIDs",
+      version: "2.1.325",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "missing-disk-ids",
+    },
+    {
+      name: "current",
+      version: "2.1.326",
+      resumesAtThinking: true,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "segment-only",
+      version: "2.1.326",
+      resumesAtThinking: true,
+      segmentOnly: true,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "text",
+    },
+    {
+      name: "source segment-only",
+      version: "2.1.111",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: true,
+      sourceSegmentOnly: true,
+      shapeRejects: false,
+      tailCase: "thinking",
+      cutThinkingOnly: false,
+    },
+    {
+      name: "thinking-only cut",
+      version: "2.1.325",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: true,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "thinking",
+    },
+    {
+      name: "current missing IDs",
+      version: "2.1.326",
+      resumesAtThinking: true,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "missing-ids",
+    },
+    {
+      name: "current unresolved disk UUIDs",
+      version: "2.1.326",
+      resumesAtThinking: true,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "missing-disk-ids",
+    },
+    {
+      name: "current both preservation forms",
+      version: "2.1.326",
+      resumesAtThinking: true,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: false,
+      tailCase: "both-forms",
+    },
+    {
+      name: "retained-only thinking reply",
+      version: "2.1.325",
+      resumesAtThinking: false,
+      segmentOnly: false,
+      prepareDeclines: false,
+      sourceSegmentOnly: false,
+      shapeRejects: true,
+      tailCase: "retained-only",
+    },
+  ] as const)(
+    "does not retain obsolete thinking-only replies for $name Claude Code",
+    ({
+      version,
+      resumesAtThinking,
+      segmentOnly,
+      prepareDeclines,
+      sourceSegmentOnly,
+      shapeRejects,
+      tailCase,
+      cutThinkingOnly,
+    }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const configDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-bg-cmp-thinking-",
+        });
+        const sourceSessionId = "66666666-6666-4666-8666-666666666666";
+        const projectDir = NodePath.join(configDir, "projects", "-workspace");
+        yield* fileSystem.makeDirectory(projectDir, { recursive: true });
+        const sourcePath = NodePath.join(projectDir, sourceSessionId + ".jsonl");
+        const uuid = (index: number) =>
+          "eeeeeeee-0000-4000-8000-" + String(index).padStart(12, "0");
+        const entry = (
+          index: number,
+          type: "user" | "assistant",
+          content: unknown,
+          stopReason?: string,
+          messageId?: string,
+        ) =>
+          encodeJsonString({
+            type,
+            uuid: uuid(index),
+            parentUuid: index === 1 ? null : uuid(index - 1),
+            sessionId: sourceSessionId,
+            cwd: "/workspace",
+            isSidechain: false,
+            timestamp: "2026-12-10T00:00:00.000Z",
+            message:
+              type === "user"
+                ? { role: "user", content }
+                : {
+                    role: "assistant",
+                    ...(messageId === undefined ? {} : { id: messageId }),
+                    content,
+                    stop_reason: stopReason ?? null,
+                  },
+          });
+        const transcript = [
+          entry(1, "user", "Think through the next step."),
+          entry(
+            2,
+            "assistant",
+            [{ type: "thinking", thinking: "The next step is safe." }],
+            "end_turn",
+            "msg-earlier-thinking",
+          ),
+          encodeJsonString({
+            type: "system",
+            subtype: "compact_boundary",
+            uuid: uuid(3),
+            parentUuid: uuid(2),
+            compactMetadata: sourceSegmentOnly
+              ? {
+                  preservedSegment: {
+                    headUuid: uuid(2),
+                    anchorUuid: uuid(1),
+                    tailUuid: uuid(2),
+                  },
+                }
+              : {},
+          }),
+          encodeJsonString({
+            type: "user",
+            uuid: uuid(4),
+            parentUuid: uuid(3),
+            isCompactSummary: true,
+            sessionId: sourceSessionId,
+            message: { role: "user", content: "Summary of the earlier prompt." },
+          }),
+          entry(5, "user", "Now answer with text."),
+          entry(
+            6,
+            "assistant",
+            (cutThinkingOnly ?? prepareDeclines)
+              ? [{ type: "thinking", thinking: "The cut is thinking-only." }]
+              : [{ type: "text", text: "done" }],
+            "end_turn",
+            "msg-cut",
+          ),
+        ];
+        yield* fileSystem.writeFileString(sourcePath, transcript[0] + "\n");
+        let tailAfterClose: ReadonlyArray<string> | undefined;
+
+        const realRunner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
+          Effect.provide(
+            ClaudeAdapter.layerQueryRunner.pipe(
+              Layer.provide(PortScanner.layerTest),
+              Layer.provide(
+                Layer.succeed(
+                  ProviderEventLoggers.ProviderEventLoggers,
+                  ProviderEventLoggers.NoOpProviderEventLoggers,
+                ),
+              ),
+            ),
+          ),
+        );
+        const h = yield* makeClaudeHarness({
+          environment: { CLAUDE_CONFIG_DIR: configDir },
+          backgroundCompaction: true,
+          runtimePolicy: { cwd: configDir },
+          query: {
+            sessionId: sourceSessionId,
+            onForkSession: realRunner.forkSession,
+            onOpen: (input, ctrl, processIndex) => {
+              if (input.options.resume === undefined) return Effect.void;
+              const copyId = input.options.resume;
+              return Effect.gen(function* () {
+                const copyPath = NodePath.join(projectDir, `${copyId}.jsonl`);
+                const copied = (yield* fileSystem.readFileString(copyPath)).trim().split("\n");
+                const copiedRows = copied.map((line) => JSON.parse(line));
+                const head = copiedRows.at(-1)!.uuid;
+                const retainedThinkingUuid = copiedRows.find(
+                  (row) => row.forkedFrom?.messageUuid === uuid(2),
+                )?.uuid;
+                if (tailCase === "retained-only") assert.isString(retainedThinkingUuid);
+                yield* fileSystem.writeFileString(
+                  copyPath,
+                  `${[
+                    ...copiedRows,
+                    {
+                      type: "assistant",
+                      uuid: uuid(100),
+                      parentUuid: head,
+                      sessionId: copyId,
+                      message: {
+                        model: "<synthetic>",
+                        stop_reason: "stop_sequence",
+                        content: [{ type: "text", text: "No response requested." }],
+                      },
+                    },
+                    { type: "last-prompt", leafUuid: uuid(100), sessionId: copyId },
+                    {
+                      type: "system",
+                      subtype: "compact_boundary",
+                      uuid: uuid(101),
+                      parentUuid: null,
+                      logicalParentUuid: uuid(100),
+                      compactMetadata:
+                        tailCase === "missing-disk-ids"
+                          ? { preservedMessages: { uuids: ["missing-id"] } }
+                          : tailCase === "missing-ids"
+                            ? { preservedMessages: { allUuids: ["missing-id"] } }
+                            : tailCase === "both-forms"
+                              ? {
+                                  preserved_messages: { uuids: [] },
+                                  preservedSegment: null,
+                                }
+                              : tailCase === "retained-only"
+                                ? { preservedMessages: { uuids: [retainedThinkingUuid] } }
+                                : segmentOnly
+                                  ? {
+                                      preservedSegment: {
+                                        headUuid: uuid(1),
+                                        anchorUuid: uuid(2),
+                                        tailUuid: uuid(3),
+                                      },
+                                    }
+                                  : {},
+                      sessionId: copyId,
+                    },
+                    {
+                      type: "user",
+                      uuid: uuid(102),
+                      parentUuid: uuid(101),
+                      isCompactSummary: true,
+                      sessionId: copyId,
+                      message: { role: "user", content: "Summary." },
+                    },
+                    { type: "last-prompt", leafUuid: uuid(102), sessionId: copyId },
+                  ]
+                    .map((entry) => encodeJsonString(entry))
+                    .join("\n")}\n`,
+                );
+                yield* ctrl.emitAll(
+                  [
+                    F.compactBoundary(
+                      { trigger: "manual", pre_tokens: 50_000, post_tokens: 8_000 },
+                      { uuid: uuid(101), sessionId: copyId },
+                    ),
+                    F.result({ uuid: uuid(103), sessionId: copyId, result: "" }),
+                  ],
+                  processIndex,
+                );
+                yield* ctrl.endProcess(processIndex);
+              }).pipe(Effect.orDie);
+            },
+            onClose: (_ctrl, processIndex) =>
+              processIndex === 0 && tailAfterClose !== undefined
+                ? fileSystem
+                    .writeFileString(
+                      sourcePath,
+                      `${[...transcript, ...tailAfterClose].join("\n")}\n`,
+                    )
+                    .pipe(Effect.orDie)
+                : Effect.void,
+          },
+        });
+        yield* h.startTurn("Think through the next step.");
+        yield* h.claude.emitAndWait(
+          F.init({
+            session_id: sourceSessionId,
+            ...(version === undefined ? {} : { claude_code_version: version }),
+          }),
+        );
+        yield* h.claude.emitTo(
+          0,
+          F.result({ uuid: uuid(5), sessionId: sourceSessionId, result: "done" }),
+        );
+        yield* h.awaitTerminal(1);
+        yield* fileSystem.writeFileString(sourcePath, transcript.join("\n") + "\n");
+
+        const prepared = yield* h.runtime.prepareCompaction!({
+          providerThread: h.providerThread,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        });
+        if (prepareDeclines) {
+          assert.isNull(prepared);
+          assert.lengthOf(h.claude.forkCalls(), 0);
+          return;
+        }
+        assert.isNotNull(prepared);
+        assert.lengthOf(h.claude.forkCalls(), 1);
+        if (prepared === null) return;
+        assert.equal(prepared.cutPoint, uuid(6));
+
+        const thinkingTail =
+          tailCase === "retained-only"
+            ? []
+            : [
+                entry(7, "user", "A new prompt after the prepared cut."),
+                entry(
+                  8,
+                  "assistant",
+                  tailCase === "text" || tailCase === "both-forms"
+                    ? [{ type: "text", text: "A normal tail answer." }]
+                    : [{ type: "thinking", thinking: "A thought after the prepared cut." }],
+                  "end_turn",
+                  "msg-thinking-tail",
+                ),
+              ];
+        if (resumesAtThinking) {
+          yield* fileSystem.writeFileString(
+            sourcePath,
+            `${[...transcript, ...thinkingTail].join("\n")}\n`,
+          );
+          const applied = yield* h.runtime.applyPreparedCompaction!({
+            providerThread: h.providerThread,
+            prepared,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          });
+          assert.equal(applied === null, shapeRejects);
+          if (applied === null) yield* h.runtime.discardPreparedCompaction!(prepared);
+        } else if (segmentOnly) {
+          yield* fileSystem.writeFileString(sourcePath, transcript.join("\n") + "\n");
+          const closesBeforeSegment = h.claude.closeCount();
+          assert.isNull(
+            yield* h.runtime.applyPreparedCompaction!({
+              providerThread: h.providerThread,
+              prepared,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            }),
+          );
+          assert.equal(h.claude.closeCount(), closesBeforeSegment);
+          yield* h.runtime.discardPreparedCompaction!(prepared);
+        } else if (
+          tailCase === "retained-only" ||
+          tailCase === "missing-ids" ||
+          tailCase === "missing-disk-ids"
+        ) {
+          yield* fileSystem.writeFileString(sourcePath, transcript.join("\n") + "\n");
+          const closesBeforeRetained = h.claude.closeCount();
+          assert.isNull(
+            yield* h.runtime.applyPreparedCompaction!({
+              providerThread: h.providerThread,
+              prepared,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            }),
+          );
+          assert.equal(h.claude.closeCount(), closesBeforeRetained);
+          yield* h.runtime.discardPreparedCompaction!(prepared);
+        } else {
+          tailAfterClose = thinkingTail;
+          yield* fileSystem.writeFileString(sourcePath, transcript.join("\n") + "\n");
+          const closesBeforeTail = h.claude.closeCount();
+          assert.isNull(
+            yield* h.runtime.applyPreparedCompaction!({
+              providerThread: h.providerThread,
+              prepared,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            }),
+          );
+          assert.isAbove(h.claude.closeCount(), closesBeforeTail);
+          tailAfterClose = undefined;
+          yield* h.runtime.discardPreparedCompaction!(prepared);
+        }
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it("discards a failed copy that only holds Claude's notice that it is a copy", () => {
     // Recorded from Claude Code 2.1.355: this notice has isMeta and no promptSource.
     const notice =
@@ -3732,6 +4401,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
       type: "user" | "assistant",
       content: unknown,
       stopReason?: string,
+      messageId?: string,
     ) =>
       encodeJsonString({
         type,
@@ -3742,7 +4412,12 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
         message:
           type === "user"
             ? { role: "user", content }
-            : { role: "assistant", content, stop_reason: stopReason ?? null },
+            : {
+                role: "assistant",
+                ...(messageId === undefined ? {} : { id: messageId }),
+                content,
+                stop_reason: stopReason ?? null,
+              },
       });
     const use = (id: string) => ({ type: "tool_use", id, name: "Bash", input: {} });
     const res = (id: string) => ({ type: "tool_result", tool_use_id: id, content: "ok" });
@@ -3832,6 +4507,336 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
     assert.isUndefined(tail([...finished, '{"type":"user"'], "a0"));
     assert.isUndefined(tail(finished, "r1"));
     assert.isUndefined(tail(parallel, "a0"));
+
+    const thinkingCut = line(
+      "a-thinking",
+      "a2",
+      "assistant",
+      [{ type: "thinking", thinking: "A thought before the next step." }],
+      "end_turn",
+      "msg-thinking-only",
+    );
+    const redactedThinkingCut = line(
+      "a-redacted-thinking",
+      "a2",
+      "assistant",
+      [{ type: "redacted_thinking", data: "opaque" }],
+      "end_turn",
+      "msg-redacted-thinking-only",
+    );
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(thinkingCut).entries,
+        "a-thinking",
+      ),
+    );
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(redactedThinkingCut).entries,
+        "a-redacted-thinking",
+      ),
+    );
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(readClaudeTranscriptText(finished.at(-1)!).entries, "a2"),
+    );
+
+    const groupedTextAndThinking = [
+      line(
+        "a-group-text",
+        "a2",
+        "assistant",
+        [{ type: "text", text: "Visible answer." }],
+        "end_turn",
+        "msg-grouped-reply",
+      ),
+      line(
+        "a-group-thinking",
+        "a-group-text",
+        "assistant",
+        [{ type: "thinking", thinking: "A thought in the same reply." }],
+        "end_turn",
+        "msg-grouped-reply",
+      ),
+    ];
+    const groupedEntries = readClaudeTranscriptText(groupedTextAndThinking.join("\n")).entries;
+    assert.isFalse(claudeCompactionCutIsThinkingOnly(groupedEntries, "a-group-thinking"));
+
+    const thinkingCutWithPostCutSibling = [
+      line(
+        "a-post-cut-thinking",
+        "a2",
+        "assistant",
+        [{ type: "thinking", thinking: "Thinking at the cut." }],
+        "end_turn",
+        "msg-post-cut-sibling",
+      ),
+      line("a-post-cut-user", "a-post-cut-thinking", "user", "After the cut"),
+      line(
+        "a-post-cut-text",
+        "a-post-cut-user",
+        "assistant",
+        [{ type: "text", text: "Text after the cut." }],
+        "end_turn",
+        "msg-post-cut-sibling",
+      ),
+    ];
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(thinkingCutWithPostCutSibling.join("\n")).entries,
+        "a-post-cut-thinking",
+      ),
+      "post-cut siblings cannot mask a thinking-only cut",
+    );
+
+    const groupedToolUseAndThinking = [
+      line(
+        "a-group-tool",
+        "a2",
+        "assistant",
+        [use("grouped-tool")],
+        "tool_use",
+        "msg-grouped-tool",
+      ),
+      line(
+        "a-group-tool-thinking",
+        "a-group-tool",
+        "assistant",
+        [{ type: "thinking", thinking: "Thinking after the tool call." }],
+        "end_turn",
+        "msg-grouped-tool",
+      ),
+    ];
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(groupedToolUseAndThinking.join("\n")).entries,
+        "a-group-tool-thinking",
+      ),
+      "tool_use plus thinking snapshots stay grouped by message.id",
+    );
+
+    const emptyContent = line("a-empty-content", "a2", "assistant", [], "end_turn", "msg-empty");
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(readClaudeTranscriptText(emptyContent).entries),
+      "an empty content snapshot is not thinking-only",
+    );
+    const emptyThenThinking = [
+      emptyContent,
+      line(
+        "a-empty-then-thinking",
+        "a-empty-content",
+        "assistant",
+        [{ type: "thinking", thinking: "Thinking remains after an empty snapshot." }],
+        "end_turn",
+        "msg-empty",
+      ),
+    ];
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(emptyThenThinking.join("\n")).entries,
+        "a-empty-then-thinking",
+      ),
+      "an empty snapshot cannot mask a thinking-only reply",
+    );
+    const emptyMessageId = [
+      line(
+        "a-empty-id-text",
+        "a2",
+        "assistant",
+        [{ type: "text", text: "Visible" }],
+        "end_turn",
+        "",
+      ),
+      line(
+        "a-empty-id-thinking",
+        "a-empty-id-text",
+        "assistant",
+        [{ type: "thinking", thinking: "Separate empty-id snapshot." }],
+        "end_turn",
+        "",
+      ),
+    ];
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(emptyMessageId.join("\n")).entries,
+        "a-empty-id-thinking",
+      ),
+      "empty message IDs do not merge unrelated snapshots",
+    );
+
+    const compactBoundaryRows = [
+      line("old-user", null, "user", "Old prompt"),
+      line(
+        "old-thinking",
+        "old-user",
+        "assistant",
+        [{ type: "thinking", thinking: "Obsolete thought." }],
+        "end_turn",
+        "msg-obsolete-thinking",
+      ),
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        uuid: "old-boundary",
+        parentUuid: "old-thinking",
+        compactMetadata: {},
+      },
+      {
+        type: "user",
+        uuid: "old-summary",
+        parentUuid: "old-boundary",
+        isCompactSummary: true,
+        message: { role: "user", content: "Summary of old prompt." },
+      },
+      line("current-user", "old-summary", "user", "Current prompt"),
+      line(
+        "current-answer",
+        "current-user",
+        "assistant",
+        [{ type: "text", text: "Current answer." }],
+        "end_turn",
+        "msg-current-answer",
+      ),
+    ];
+    const compactBoundaryEntries = compactBoundaryRows.map((row) =>
+      typeof row === "string" ? JSON.parse(row) : row,
+    );
+    const compactBoundaryText = compactBoundaryEntries
+      .map((entry) => encodeJsonString(entry))
+      .join("\n");
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(compactBoundaryText).entries,
+        "current-answer",
+      ),
+      "an earlier thinking-only reply replaced by a compact boundary is obsolete",
+    );
+    const preservedBoundaryEntries = compactBoundaryEntries.map((entry) =>
+      entry.uuid === "old-boundary"
+        ? {
+            ...entry,
+            compactMetadata: { preserved_messages: { uuids: ["old-thinking"] } },
+          }
+        : entry,
+    );
+    assert.isTrue(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(
+          preservedBoundaryEntries.map((entry) => encodeJsonString(entry)).join("\n"),
+        ).entries,
+        "current-answer",
+      ),
+      "a thinking-only reply explicitly preserved by the boundary still loads",
+    );
+    const rewoundBranchEntries = [
+      line("branch-root", null, "user", "Root prompt"),
+      line(
+        "rewound-thinking",
+        "branch-root",
+        "assistant",
+        [{ type: "thinking", thinking: "Obsolete branch thought." }],
+        "end_turn",
+        "msg-rewound-thinking",
+      ),
+      line("active-prompt", "branch-root", "user", "Active prompt"),
+      line(
+        "active-answer",
+        "active-prompt",
+        "assistant",
+        [{ type: "text", text: "Active answer." }],
+        "end_turn",
+        "msg-active-answer",
+      ),
+    ];
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(rewoundBranchEntries.join("\n")).entries,
+        "active-answer",
+      ),
+      "a thinking-only reply on a rewound branch is not loaded",
+    );
+
+    const thinkingTail = line(
+      "a-thinking-tail",
+      "a2",
+      "assistant",
+      [{ type: "thinking", thinking: "A thought after the cut." }],
+      "end_turn",
+      "msg-thinking-tail",
+    );
+    const sourceWithThinkingTail = readClaudeTranscriptText(
+      [...finished, thinkingTail].join("\n"),
+      { keepAfter: "a2" },
+    ).entries;
+    const preparedTail = claudePreparedCompactionTail({
+      source: sourceWithThinkingTail,
+      copy: copyAt("a2"),
+      sourceSessionId: sessionId,
+      copySessionId,
+      cutPoint: "a2",
+    });
+    assert.isDefined(preparedTail);
+    const thinkingOnlyTail = claudeCompactionCutIsThinkingOnly(preparedTail?.entries, undefined);
+    assert.isTrue(thinkingOnlyTail);
+
+    const groupedTail = [
+      line(
+        "a-group-tail-text",
+        "a2",
+        "assistant",
+        [{ type: "text", text: "Visible tail answer." }],
+        "end_turn",
+        "msg-grouped-tail",
+      ),
+      line(
+        "a-group-tail-thinking",
+        "a-group-tail-text",
+        "assistant",
+        [{ type: "thinking", thinking: "Thinking in the visible tail reply." }],
+        "end_turn",
+        "msg-grouped-tail",
+      ),
+    ];
+    const sourceWithGroupedTail = readClaudeTranscriptText(
+      [...finished, ...groupedTail].join("\n"),
+      { keepAfter: "a2" },
+    ).entries;
+    const groupedTailPlan = claudePreparedCompactionTail({
+      source: sourceWithGroupedTail,
+      copy: copyAt("a2"),
+      sourceSessionId: sessionId,
+      copySessionId,
+      cutPoint: "a2",
+    });
+    assert.isDefined(groupedTailPlan);
+    const groupedTailIsUnsafe = claudeCompactionCutIsThinkingOnly(
+      groupedTailPlan?.entries,
+      undefined,
+    );
+    assert.isFalse(groupedTailIsUnsafe);
+    const retainedText = line(
+      "a-retained-text",
+      "a2",
+      "assistant",
+      [{ type: "text", text: "Retained text before the compact boundary." }],
+      "end_turn",
+      "msg-retained-tail",
+    );
+    const retainedThinkingTail = line(
+      "a-retained-thinking",
+      "a2",
+      "assistant",
+      [{ type: "thinking", thinking: "Thinking after the compact boundary." }],
+      "end_turn",
+      "msg-retained-tail",
+    );
+    assert.isFalse(
+      claudeCompactionCutIsThinkingOnly(
+        readClaudeTranscriptText(retainedThinkingTail).entries,
+        undefined,
+        readClaudeTranscriptText(retainedText).entries,
+      ),
+      "explicitly retained text keeps a split reply eligible",
+    );
 
     const withId = (raw: string, id: string) => {
       const entry = JSON.parse(raw);
@@ -4124,6 +5129,24 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
           assert.notProperty(compactionQuery?.options ?? {}, key);
         }
         assert.equal(h.claude.offers()[2]?.message.content, "/compact");
+        // Older and unknown Claude versions drop a thinking-only root reply in the appended tail.
+        // The guard must decline before closing the source process.
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[
+            ...beforeCut,
+            entry(5, "user", toolResult("tool-2", "TAIL-FACT")),
+            entry(6, "assistant", [{ type: "thinking", thinking: "Tail thought." }], "end_turn"),
+          ].join("\n")}\n`,
+        );
+        const closesBeforeThinkingTail = h.claude.closeCount();
+        assert.isNull(yield* h.runtime.applyPreparedCompaction!(applyInput));
+        assert.equal(h.claude.closeCount(), closesBeforeThinkingTail);
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[...beforeCut, ...afterCut].join("\n")}\n`,
+        );
+
         // Applying waits for the turn boundary.
         yield* h.startTurn("Finish the steps");
         assert.isNull(yield* h.runtime.applyPreparedCompaction!(applyInput));

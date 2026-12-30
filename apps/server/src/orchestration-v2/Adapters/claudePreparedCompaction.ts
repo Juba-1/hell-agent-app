@@ -50,9 +50,19 @@ const isChainEntry = (entry: Entry) =>
   CHAIN_TYPES.has(field(entry, "type")) &&
   field(entry, "isSidechain") !== true;
 
+const messageIdOf = (entry: Entry) => {
+  const id = field(field(entry, "message"), "id");
+  return field(entry, "type") === "assistant" && typeof id === "string" && id.length > 0
+    ? id
+    : undefined;
+};
+
 const isCompactionEntry = (entry: Entry) =>
   (field(entry, "type") === "system" && field(entry, "subtype") === "compact_boundary") ||
   field(entry, "isCompactSummary") === true;
+
+const isCompactBoundary = (entry: Entry) =>
+  field(entry, "type") === "system" && field(entry, "subtype") === "compact_boundary";
 
 // A tool result, or an assistant message that ended without calling a tool.
 const isCompletedEntry = (entry: Entry) => {
@@ -336,11 +346,6 @@ const compactedAfter = (entries: ReadonlyArray<Entry>, uuid: string) => {
   return index < 0 || entries.slice(index + 1).some(isCompactionEntry);
 };
 
-const messageIdOf = (entry: Entry) => {
-  const id = field(field(entry, "message"), "id");
-  return field(entry, "type") === "assistant" && typeof id === "string" ? id : undefined;
-};
-
 /**
  * The chain after the cut plus parallel calls on sibling branches, placed as the SDK loader does:
  * after the message's last chain entry, calls then results by timestamp; a result linked only by
@@ -479,6 +484,195 @@ export function claudeCompactionCutPoint(entries: Entries): string | undefined {
   return cutUuid === undefined || compactedAfter(entries, cutUuid) ? undefined : cutUuid;
 }
 
+const isRootAssistant = (entry: Entry) =>
+  field(entry, "type") === "assistant" &&
+  field(entry, "isSidechain") !== true &&
+  field(entry, "parent_tool_use_id") == null;
+
+const assistantReplyKey = (entry: Entry) => {
+  const messageId = messageIdOf(entry);
+  return messageId === undefined ? uuidOf(entry) : `message:${messageId}`;
+};
+
+const assistantReplySnapshotKey = (entry: Entry) => {
+  if (!isRootAssistant(entry)) return undefined;
+  const messageId = messageIdOf(entry);
+  const parentUuid = field(entry, "parentUuid");
+  if (messageId === undefined || (typeof parentUuid !== "string" && parentUuid !== null))
+    return undefined;
+  return `${messageId}\u0000${parentUuid === null ? "<root>" : parentUuid}`;
+};
+
+const retainedEntriesWithReplySiblings = (
+  entries: ReadonlyArray<Entry>,
+  retained: ReadonlySet<string>,
+) => {
+  const retainedEntries = entries.filter((entry) => {
+    const uuid = uuidOf(entry);
+    return uuid !== undefined && retained.has(uuid);
+  });
+  const retainedReplies = new Set(
+    retainedEntries
+      .map(assistantReplySnapshotKey)
+      .filter((key): key is string => key !== undefined),
+  );
+  return entries.filter((entry) => {
+    const uuid = uuidOf(entry);
+    if (uuid === undefined) return false;
+    const reply = assistantReplySnapshotKey(entry);
+    return retained.has(uuid) || (reply !== undefined && retainedReplies.has(reply));
+  });
+};
+
+const isThinkingBlock = (block: unknown) => {
+  const type = field(block, "type");
+  return type === "thinking" || type === "redacted_thinking";
+};
+
+const preservedUuids = (
+  entries: ReadonlyArray<Entry>,
+  boundary: Entry | undefined,
+): {
+  readonly uuids: ReadonlySet<string>;
+  readonly unknown: boolean;
+  readonly unresolved: boolean;
+} => {
+  const metadata = field(boundary, "compactMetadata");
+  const preserved = field(metadata, "preservedMessages") ?? field(metadata, "preserved_messages");
+  const diskIds = field(preserved, "uuids");
+  const memoryIds = field(preserved, "allUuids");
+  const ids = diskIds ?? memoryIds;
+  const hasPreservedMessages = preserved !== undefined && preserved !== null;
+  const byUuid = new Map<string, Entry>();
+  for (const entry of entries) {
+    const uuid = uuidOf(entry);
+    if (uuid !== undefined) byUuid.set(uuid, entry);
+  }
+  if (hasPreservedMessages && !Array.isArray(ids)) {
+    return { uuids: new Set(), unknown: true, unresolved: false };
+  }
+  if (Array.isArray(ids)) {
+    const strings = ids.filter((id): id is string => typeof id === "string");
+    const missing = new Set(strings.filter((id) => !byUuid.has(id)));
+    return {
+      uuids: new Set(strings.filter((id) => !missing.has(id))),
+      unknown: strings.length !== ids.length,
+      unresolved: strings.length === ids.length && missing.size > 0,
+    };
+  }
+  const segment = field(metadata, "preservedSegment") ?? field(metadata, "preserved_segment");
+  if (segment === undefined || segment === null) {
+    return { uuids: new Set(), unknown: false, unresolved: false };
+  }
+  const head = field(segment, "headUuid") ?? field(segment, "head_uuid");
+  const tail = field(segment, "tailUuid") ?? field(segment, "tail_uuid");
+  if (typeof head !== "string" || typeof tail !== "string") {
+    return { uuids: new Set(), unknown: true, unresolved: false };
+  }
+  const uuids = new Set<string>();
+  let current = byUuid.get(tail);
+  while (current !== undefined) {
+    const uuid = uuidOf(current);
+    if (uuid === undefined || uuids.has(uuid)) {
+      return { uuids: new Set(), unknown: false, unresolved: true };
+    }
+    uuids.add(uuid);
+    if (uuid === head) return { uuids, unknown: false, unresolved: false };
+    const parent = field(current, "parentUuid");
+    if (typeof parent !== "string") break;
+    current = byUuid.get(parent);
+  }
+  return { uuids: new Set(), unknown: false, unresolved: true };
+};
+
+/** The messages Claude loads through the cut, including retained and split reply entries. */
+const entriesLoadedThroughCut = (
+  entries: ReadonlyArray<Entry>,
+  cutPoint: string | undefined,
+): ReadonlyArray<Entry> | null | undefined => {
+  if (cutPoint === undefined) return entries;
+  const chain = activeChain(entries);
+  const loadedChain = chain ?? entries;
+  const end = loadedChain.findIndex((entry) => uuidOf(entry) === cutPoint);
+  if (end < 0) return undefined;
+  const throughCut = loadedChain.slice(0, end + 1);
+  const boundaryIndex = throughCut.findLastIndex(isCompactBoundary);
+  const boundary = boundaryIndex < 0 ? undefined : throughCut[boundaryIndex];
+  const preserved = preservedUuids(entries, boundary);
+  if (preserved.unknown || preserved.unresolved) return null;
+  const retained = preserved.uuids;
+  const startUuid = boundary === undefined ? undefined : uuidOf(boundary);
+  const start =
+    startUuid === undefined
+      ? 0
+      : Math.max(
+          0,
+          entries.findIndex((entry) => uuidOf(entry) === startUuid),
+        );
+  const selected = throughCut.slice(boundaryIndex + 1);
+  const cutEntryIndex = entries.findIndex((entry) => uuidOf(entry) === cutPoint);
+  const retainedEntries = retainedEntriesWithReplySiblings(entries, retained);
+  const retainedEntryUuids = new Set(retainedEntries.map((entry) => uuidOf(entry)));
+  const selectedForGrouping = [...selected, ...retainedEntries];
+  const selectedKeys = new Set(
+    selectedForGrouping
+      .filter(isRootAssistant)
+      .map(assistantReplyKey)
+      .filter((key): key is string => key !== undefined),
+  );
+  const siblings = entries.filter((entry, index) => {
+    if (!isRootAssistant(entry)) return false;
+    const key = assistantReplyKey(entry);
+    const uuid = uuidOf(entry);
+    return (
+      key !== undefined &&
+      selectedKeys.has(key) &&
+      ((index >= start && index <= cutEntryIndex) ||
+        (uuid !== undefined && retainedEntryUuids.has(uuid)))
+    );
+  });
+  return [...new Set([...selected, ...siblings, ...retainedEntries])];
+};
+
+/** Whether selected root replies are only thinking, grouped by `message.id` snapshots. */
+export function claudeCompactionCutIsThinkingOnly(
+  entries: Entries,
+  cutPoint?: string,
+  retainedEntries?: Entries,
+): boolean {
+  if (entries === undefined) return false;
+  const selected = entriesLoadedThroughCut(entries, cutPoint);
+  if (selected === null) return true;
+  if (selected === undefined) return false;
+  const groupingEntries =
+    cutPoint === undefined ? [...selected, ...(retainedEntries ?? [])] : selected;
+  const selectedKeys = new Set(
+    groupingEntries
+      .filter(isRootAssistant)
+      .map(assistantReplyKey)
+      .filter((key): key is string => key !== undefined),
+  );
+  if (selectedKeys.size === 0) return false;
+
+  const groups = new Map<string, Array<unknown>>();
+  for (const entry of cutPoint === undefined
+    ? [...entries, ...(retainedEntries ?? [])]
+    : selected) {
+    if (!isRootAssistant(entry)) continue;
+    const key = assistantReplyKey(entry);
+    if (key === undefined || !selectedKeys.has(key)) continue;
+    const content = field(field(entry, "message"), "content");
+    const group = groups.get(key) ?? [];
+    if (Array.isArray(content) && content.length > 0) {
+      group.push(...content);
+    }
+    groups.set(key, group);
+  }
+  return [...groups.values()].some(
+    (content) => content.length > 0 && content.every(isThinkingBlock),
+  );
+}
+
 // Claude sizes a resumed session by its last recorded usage. The source's usage still counts what
 // the summary replaced, so Claude would compact the copy again. Its next response records the real size.
 function withoutTokenUsage(message: unknown) {
@@ -609,23 +803,32 @@ export function claudePreparedCompactionTail(input: {
     return rendered;
   };
   // Claude relinks preserved messages from before the boundary when it resumes the copy.
-  // Older versions only identify a segment, so keep the source's conservative budget there.
-  const metadata = field(copyEntries[boundary], "compactMetadata");
-  const preserved = field(metadata, "preservedMessages");
-  const ids = field(preserved, "allUuids") ?? field(preserved, "uuids");
-  if (Array.isArray(ids)) {
-    const keep = new Set<unknown>(ids);
-    const retained = copyEntries.filter((entry) => keep.has(uuidOf(entry)));
+  // Older versions identify the retained splice by its segment endpoints.
+  const preserved = preservedUuids(copyEntries, copyEntries[boundary]);
+  if (preserved.unknown) return undefined;
+  if (preserved.unresolved) {
+    return { entries: tail, size: tail.length, lines, retained: undefined };
+  }
+  if (preserved.uuids.size > 0) {
+    const keep = preserved.uuids;
+    const retainedExact = copyEntries.filter((entry) => {
+      const uuid = uuidOf(entry);
+      return uuid !== undefined && keep.has(uuid);
+    });
+    if (retainedExact.length !== keep.size) return undefined;
+    const retained = retainedEntriesWithReplySiblings(copyEntries, keep);
     return {
+      entries: tail,
       size: tail.length,
       lines,
-      retained: retained.length === keep.size ? retained.concat(tail) : undefined,
+      retained: retained.concat(tail),
     };
   }
   return {
+    entries: tail,
     size: tail.length,
     lines,
-    retained: preserved || field(metadata, "preservedSegment") ? undefined : tail,
+    retained: tail,
   };
 }
 
