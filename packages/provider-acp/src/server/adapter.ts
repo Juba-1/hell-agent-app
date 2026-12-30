@@ -4176,7 +4176,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             });
           }
         });
-        const clearTerminatedBackgroundWork = Effect.fnUntraced(function* () {
+        const clearTerminatedBackgroundWork = Effect.fnUntraced(function* (
+          openTurnSessionId?: string,
+        ) {
           pendingWirePrompts.clear();
           yield* endReleasedTools("failed");
           agentRequests.clear();
@@ -4224,8 +4226,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           // A settled turn's snapshot is still cached as active; only an open turn still runs.
           const active = yield* Ref.get(activeTurn);
           yield* clearStoppedBackgroundThreads(
-            active === null || active.finalized ? undefined : active.nativeThreadId,
+            openTurnSessionId ??
+              (active === null || active.finalized ? undefined : active.nativeThreadId),
           );
+        });
+        const endNativeAgentWork = Effect.fnUntraced(function* (status: "failed" | "interrupted") {
+          agentWork = { sessionUpdate: "state_update", state: "idle", stopReason: "error" };
+          for (const child of nativeChildren.values()) {
+            if (child.status !== "running") continue;
+            child.status = status === "failed" ? "failed" : "cancelled";
+            child.result = null;
+          }
+          for (const child of nativeChildren.values()) {
+            if (
+              child.subagent === undefined ||
+              acpSubagentStatusIsTerminal(child.subagent.task.status)
+            )
+              continue;
+            child.result = null;
+            yield* publishNativeChildStatus(child, status);
+          }
         });
         const handleRuntimeTerminationAtGeneration = (runtimeGeneration: number) =>
           runRuntimeCallbackAtGeneration(
@@ -4264,21 +4284,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 );
                 return;
               }
-              agentWork = { sessionUpdate: "state_update", state: "idle", stopReason: "error" };
-              for (const child of nativeChildren.values()) {
-                if (child.status !== "running") continue;
-                child.status = "failed";
-                child.result = null;
-              }
-              for (const child of nativeChildren.values()) {
-                if (
-                  child.subagent === undefined ||
-                  acpSubagentStatusIsTerminal(child.subagent.task.status)
-                )
-                  continue;
-                child.result = null;
-                yield* publishNativeChildStatus(child, "failed");
-              }
+              yield* endNativeAgentWork("failed");
               yield* clearTerminatedBackgroundWork();
               const context = yield* Ref.get(activeTurn);
               if (context !== null) {
@@ -11246,6 +11252,27 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (watchdog !== undefined) {
             yield* Fiber.interrupt(watchdog).pipe(Effect.forkDetach, Effect.asVoid);
           }
+          if (threadDisposition === "broken") {
+            // A broken history cannot accept late reports or answers, so end open work as if the
+            // agent had exited and quarantine late traffic; otherwise replacement is blocked.
+            yield* Ref.set(stoppedRunQuarantine, true);
+            yield* requireRuntimeRestart;
+            if (followsAgentWorkState) {
+              yield* endNativeAgentWork(settledStatus === "failed" ? "failed" : "interrupted");
+            }
+            yield* clearTerminatedBackgroundWork(context.nativeThreadId);
+            if (settledStatus === "failed") {
+              for (const tool of context.tools.values()) {
+                if (
+                  toolStatus(tool.status) === "waiting" &&
+                  extractSubagentUpdate(tool) === undefined
+                ) {
+                  yield* emitTool(context, tool, "failed");
+                }
+              }
+              yield* terminalizeOpenSubagents(context, "failed");
+            }
+          }
           const directStopQuarantine = yield* Ref.get(stoppedRunQuarantine);
           const readTranscript = flavor.makeSubagentTranscriptBatch?.();
           if (flavor.subagentsIdleOnTurnCompletion === true) {
@@ -11454,6 +11481,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const rootSessionId = yield* Ref.get(activeSessionId);
           const childTurnsContinue =
             settledStatus === "failed" &&
+            threadDisposition !== "broken" &&
             (options?.childTurnsContinue === true ||
               (followsAgentWorkState &&
                 rootSessionId !== null &&
