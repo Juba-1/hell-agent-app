@@ -1776,6 +1776,7 @@ export function AddProjectDestinationScreen(props: {
         remoteUrl,
         destinationPath: resolved.path,
         ...(props.subdirectory ? { subdirectory: props.subdirectory } : {}),
+        ...(handoff ? { adoptExistingCheckout: true } : {}),
       },
     });
     if (AsyncResult.isFailure(startResult)) {
