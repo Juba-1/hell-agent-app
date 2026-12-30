@@ -9,6 +9,7 @@ import {
   type LimitAccount,
   collectExternalUsageLinks,
   collectLimitNotices,
+  collectPooledUsageLimits,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -17,6 +18,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  foreignUsageLimitSources,
   paceOf,
   paceRemainingPercent,
   usageLimitDisplayPercent,
@@ -1190,6 +1192,20 @@ describe("/usage-limits", () => {
       accountId: "oss",
       creditId: "oss-credit",
     });
+
+    // A credit is spent for good, so another machine's hub adds its rows without one, and never
+    // changes a row this environment reads itself.
+    const foreign = foreignUsageLimitSources(
+      EnvironmentId.make("here"),
+      new Map([[EnvironmentId.make("there"), { usageLimitSources: hubs }]]),
+    );
+    const pooled = (own: typeof hubs) =>
+      collectPooledUsageLimits(selected.instanceId, [selected], own, foreign, now, null)!.accounts;
+    expect(pooled(hubs).slice(0, report!.accounts.length)).toEqual(report!.accounts);
+    const added = pooled([]).slice(1);
+    expect(added.map((account) => account.label)).toEqual(["Accounts · oss"]);
+    expect(added[0]).not.toHaveProperty("resetCreditInput");
+    expect(added[0]?.limits).not.toHaveProperty("resetCredits");
   });
 
   it("keeps unidentified custom instances separate, filtering by driver", () => {
