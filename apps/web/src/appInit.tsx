@@ -60,7 +60,7 @@ import { startThreadVisitedMigration } from "./hooks/useThreadVisitedMigration";
 import { installDesktopPasteAsText } from "./lib/desktopPasteAsText";
 import { syncDocumentPinchZoomAttribute } from "./lib/pinchZoom";
 import {
-  syncDocumentElectronPlatformClasses,
+  syncDocumentElectronClass,
   syncDocumentWindowControlsOverlayClass,
 } from "./lib/windowControlsOverlay";
 import { isLocalEnvironmentDisabled } from "./localEnvironment";
@@ -298,7 +298,7 @@ export function startAppServices(): AppRouter {
   registerMenuAction("navigation.forward", () => navigateHistory("forward"));
 
   if (isElectron) {
-    syncDocumentElectronPlatformClasses(navigator.platform);
+    syncDocumentElectronClass();
     syncDocumentWindowControlsOverlayClass();
   }
 
