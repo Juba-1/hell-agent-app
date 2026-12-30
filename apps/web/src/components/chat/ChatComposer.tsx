@@ -2442,6 +2442,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const { staged } = await stageComposerAttachments([file], { addition });
       if (!staged) throw new Error(gt`Could not finish voice recording.`);
       saveVoiceRecording(file);
+      return { name: file.name, sizeBytes: file.size };
     },
     environmentId,
     projectId: activeProjectId,
@@ -2473,6 +2474,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               pendingImports: pendingThreadImportsRef.current,
             });
             if (!attached) throw new Error(gt`Could not finish voice recording.`);
+            return { name: attached.name, sizeBytes: attached.size };
           },
           commitStoredText: (text) => {
             const live = resolveLiveComposerDraftTarget(composerDraftTarget);
