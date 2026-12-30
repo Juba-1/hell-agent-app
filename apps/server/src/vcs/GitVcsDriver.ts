@@ -1349,6 +1349,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const longPaths = hostPlatform === "win32" ? ["-c", "core.longpaths=true"] : [];
   // Folders where staging has failed on a file named NUL; only they pay for its exclusion.
   const nulFileFolders = new Set<string>();
+  // Their last restore failed, so they still hold what a merge started since brought in.
+  const unrestoredSubmodules = new Set<string>();
   // As an ignore rule, clean also passes over the file inside a folder it would otherwise remove.
   const keepDeviceFiles = hostPlatform === "win32" ? ["-e", "[nN][uU][lL]"] : [];
 
@@ -3859,6 +3861,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       ] = lines;
       // A capture keeps no index for an ignored folder; one left from before must not be read.
       if (yield* isWorkspaceIgnored(input.cwd, prefix)) return false;
+      // The copy would carry a time from before the merge, and endNewerMerge would end it.
+      const merging = yield* fileSystem
+        .exists(path.join(path.dirname(userIndexPath), "MERGE_HEAD"))
+        .pipe(Effect.orElseSucceed(() => true));
+      if (merging) return false;
       const unchanged = yield* captureIndexes.unchanged({
         location: captureIndexes.locate({
           gitCommonDir,
@@ -4154,9 +4161,14 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
                     fallbackToHead: false,
                   })
                   .pipe(
-                    Effect.catch((cause) =>
-                      Effect.logWarning("submodule checkpoint restore failed", { cwd, cause }),
-                    ),
+                    Effect.tap(() => Effect.sync(() => unrestoredSubmodules.delete(cwd))),
+                    Effect.catch((cause) => {
+                      unrestoredSubmodules.add(cwd);
+                      return Effect.logWarning("submodule checkpoint restore failed", {
+                        cwd,
+                        cause,
+                      });
+                    }),
                   ),
               { discard: true },
             ),
@@ -4657,6 +4669,55 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
           ),
         ),
     ),
+
+    endNewerMerge: Effect.fn("GitVcsDriver.checkpoints.endNewerMerge")(function* (input) {
+      const operation = "GitVcsDriver.checkpoints.endNewerMerge";
+      const mergeHead = yield* execute({
+        operation,
+        cwd: input.cwd,
+        args: ["rev-parse", "--git-path", "MERGE_HEAD"],
+      });
+      const startedAt = yield* fileSystem.realPath(input.cwd).pipe(
+        Effect.flatMap((realCwd) =>
+          fileSystem.stat(path.resolve(realCwd, mergeHead.stdout.replace(/\r?\n$/, ""))),
+        ),
+        Effect.map(({ mtime }) => Option.getOrUndefined(mtime)?.getTime()),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (startedAt !== undefined) {
+        const capturedAt = yield* readCapturedAt(operation, input.cwd, input.checkpointRef);
+        // A clean folder's checkpoint has whole seconds: a merge from that same second may be older.
+        if (startedAt >= capturedAt + (capturedAt % 1000 === 0 ? 1000 : 0)) {
+          // Unlike `--abort`, leaves the files alone and keeps an autostash in the stash list.
+          yield* execute({ operation, cwd: input.cwd, args: ["merge", "--quit"] });
+        }
+      }
+      if (!(yield* hasGitlinks(input.cwd))) return;
+      // Submodules restore on a best-effort basis, and one without this ref was not restored.
+      yield* listSubmodules(input.cwd).pipe(
+        Effect.flatMap((submodules) =>
+          Effect.forEach(
+            submodules.filter((cwd) => !unrestoredSubmodules.has(cwd)),
+            (cwd) =>
+              checkpoints.endNewerMerge({ cwd, checkpointRef: input.checkpointRef }).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Could not end a submodule's merge after a rewind", {
+                    cwd,
+                    cause,
+                  }),
+                ),
+              ),
+            { discard: true },
+          ),
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not end submodule merges after a rewind", {
+            cwd: input.cwd,
+            cause,
+          }),
+        ),
+      );
+    }),
 
     diffCheckpoints: Effect.fn("GitVcsDriver.checkpoints.diffCheckpoints")(function* (input) {
       const operation = "GitVcsDriver.checkpoints.diffCheckpoints";
