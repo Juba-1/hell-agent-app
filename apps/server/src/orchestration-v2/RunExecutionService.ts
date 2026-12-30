@@ -853,6 +853,8 @@ export interface RunExecutionServiceV2StartRootRunInput {
     void,
     EventSink.EventSinkV2Error | IdAllocator.IdAllocatorV2Error | ProjectionStoreV2Error
   >;
+  /** Undoes `onPromptAccepted` when the turn ends without the provider having read the prompt. */
+  readonly onPromptDropped?: RunExecutionServiceV2StartRootRunInput["onPromptAccepted"];
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
 }
@@ -2506,11 +2508,8 @@ export const layer: Layer.Layer<
               input.run.threadId,
               onPromptAccepted === undefined
                 ? storeTurn
-                : eventSink.withProviderBatch(
-                    Effect.tap(storeTurn, ([, ownership]) =>
-                      Exit.isSuccess(ownership) && ownership.value ? onPromptAccepted : Effect.void,
-                    ),
-                  ),
+                : // The provider took the prompt even when Stop settled the run first.
+                  eventSink.withProviderBatch(Effect.tap(storeTurn, () => onPromptAccepted)),
             );
             storedEventCount = stored;
             if (!(yield* ownership)) {
@@ -2590,6 +2589,13 @@ export const layer: Layer.Layer<
           if (event.type === "turn.terminal") {
             yield* Ref.set(rootTerminalSeen, true);
             yield* launches.finish(input.attempt.id, event.status === "completed");
+            if (event.promptDropped && input.onPromptDropped) {
+              yield* outliveFailedWrite(
+                threadCommands
+                  .withLock(input.run.threadId, input.onPromptDropped)
+                  .pipe(Effect.as(0)),
+              );
+            }
             yield* finalizeRootRun(
               event,
               (yield* Ref.get(terminalObservedAt)) ?? DateTime.makeUnsafe(now),
