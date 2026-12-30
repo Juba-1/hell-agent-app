@@ -210,7 +210,7 @@ import {
 import { useBottomInset, useListBottomPadding } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 
-type ShelfKind = "working" | "snoozed" | "settled";
+type ShelfKind = "pinned" | "active" | "working" | "snoozed" | "settled";
 
 const SELECTION_DISMISS_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "back",
@@ -1015,6 +1015,8 @@ function ChatsContent() {
       ),
     [countUnloadedSettled, threads, olderSettledScopes],
   );
+  const [pinnedShelfExpanded, setPinnedShelfExpanded] = useState(true);
+  const [activeShelfExpanded, setActiveShelfExpanded] = useState(true);
   const layout = useMemo(
     () =>
       buildThreadListItems({
@@ -1032,6 +1034,8 @@ function ChatsContent() {
         now: layoutTime,
         workingShelfEnabled,
         workingShelfExpanded,
+        pinnedShelfExpanded,
+        activeShelfExpanded,
         projectFolders,
         inboxReturnAt: inbox.returnedAt,
         isWorking: inbox.isWorking,
@@ -1056,6 +1060,8 @@ function ChatsContent() {
       layoutTime,
       workingShelfEnabled,
       workingShelfExpanded,
+      pinnedShelfExpanded,
+      activeShelfExpanded,
       projectFolders,
       inbox,
       snoozedShelfExpanded,
@@ -1090,6 +1096,13 @@ function ChatsContent() {
         items: layout.items,
         pendingTasks,
         projectFolders: layout.projectFolders,
+        showPinnedSectionHeaders: true,
+        pinnedCount: layout.pinnedCount,
+        pinnedShelfExpanded,
+        pinnedShelfHeaderIndex: layout.pinnedShelfHeaderIndex,
+        activeCount: layout.activeCount,
+        activeShelfExpanded,
+        activeShelfHeaderIndex: layout.activeShelfHeaderIndex,
         workingCount: layout.workingCount,
         workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
@@ -1107,6 +1120,8 @@ function ChatsContent() {
     [
       layout,
       pendingTasks,
+      pinnedShelfExpanded,
+      activeShelfExpanded,
       workingShelfExpanded,
       snoozedShelfExpanded,
       settledShelfExpanded,
@@ -1364,6 +1379,14 @@ function ChatsContent() {
     ],
   );
   const toggleShelf = useCallback((kind: ShelfKind) => {
+    if (kind === "pinned") {
+      setPinnedShelfExpanded((current) => !current);
+      return;
+    }
+    if (kind === "active") {
+      setActiveShelfExpanded((current) => !current);
+      return;
+    }
     const key = SHELF_PREFERENCE[kind];
     void savePreferences({ [key]: !readPreferences()[key] });
   }, []);
@@ -1619,11 +1642,15 @@ function ChatsContent() {
         });
       } else {
         const kind: ShelfKind =
-          entry.type === "list-working-shelf"
-            ? "working"
-            : entry.type === "list-snoozed-shelf"
-              ? "snoozed"
-              : "settled";
+          entry.type === "list-pinned-shelf"
+            ? "pinned"
+            : entry.type === "list-active-shelf"
+              ? "active"
+              : entry.type === "list-working-shelf"
+                ? "working"
+                : entry.type === "list-snoozed-shelf"
+                  ? "snoozed"
+                  : "settled";
         listRows.push({
           type: "shelf",
           key: entry.key,
