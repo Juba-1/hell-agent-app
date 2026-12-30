@@ -6,6 +6,7 @@ import {
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 import {
   isCompactionCommandMessage,
@@ -145,6 +146,8 @@ const stillFenced = (threadId: ThreadId) =>
 
 const SUBAGENTS_STILL_WORK =
   "Background subagents are still working in this thread. Move it once they finish, or stop them and move it: it brings their reports and, where it can, the files they changed so far.";
+
+const GUEST_MESSAGES_WAIT = "Send or dismiss the waiting guest messages, then move the thread.";
 
 const MAX_SUBAGENTS_CARRIED = 500;
 const MAX_SUBAGENT_REPORT_CHARS = 8_000;
@@ -1461,6 +1464,9 @@ const make = Effect.gen(function* () {
           message: stillFenced(thread.id),
         });
       }
+      if (pendingGuestMessageCount(thread.guestShare) > 0) {
+        return yield* new ThreadHandoffError({ reason: "refused", message: GUEST_MESSAGES_WAIT });
+      }
       const current = thread.handoff?.state ?? null;
       if (current === "pending" || current === "departing" || current === "departed") {
         return yield* new ThreadHandoffError({
@@ -1654,12 +1660,13 @@ const make = Effect.gen(function* () {
           yield* setHandoff(threadId, "pending", null, "cancel-by-user", handoff.handoffId);
           return;
         }
-        if (yield* subagentsStillWork(threadId)) {
+        const guestWaits = pendingGuestMessageCount(records.thread.guestShare) > 0;
+        if (guestWaits || (yield* subagentsStillWork(threadId))) {
           const { acceptedAt: _a, projectId: _p, continuationPrompt: _c, ...failed } = handoff;
           yield* failMove(threadId, "pending", {
             ...failed,
             state: "failed",
-            lastError: SUBAGENTS_STILL_WORK,
+            lastError: guestWaits ? GUEST_MESSAGES_WAIT : SUBAGENTS_STILL_WORK,
           });
           return;
         }

@@ -19,7 +19,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts/chatAttachment";
-import type { GuestShareListResult } from "@t3tools/contracts/guestShare";
+import { type GuestShareListResult, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -13021,6 +13021,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (next === "departing" && projection.runs.length > 0) {
         return yield* reject("A thread moves only while no turn runs or waits on it.");
       }
+      // Departing ends the guest link, which would drop these with their files.
+      if (next === "departing" && pendingGuestMessageCount(thread.guestShare) > 0) {
+        return yield* reject("A thread moves only once its guest's messages are answered.");
+      }
       const now = yield* DateTime.now;
       if (command.acceptRequestId !== undefined) {
         const handoff = command.handoff;
@@ -13124,6 +13128,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
       const { handoff: _previous, ...rest } = thread;
+      // The thread continues on the other machine, so a guest link here ends with the move. A link
+      // there is the owner's to make.
       yield* emit(
         events,
         command,
@@ -13135,6 +13141,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: {
           ...rest,
           ...(command.handoff === null ? {} : { handoff: command.handoff }),
+          ...(next === "departed" ? { guestShare: null } : {}),
           updatedAt: now,
         },
       });
