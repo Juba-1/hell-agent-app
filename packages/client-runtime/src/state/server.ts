@@ -2043,6 +2043,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
             input.limitsOnly ?? false,
+            input.nonBlocking ?? false,
             input.omitProviders ?? options.omitRefreshedProviders === true,
           ]),
       },
