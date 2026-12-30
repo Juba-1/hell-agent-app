@@ -123,6 +123,7 @@ import {
   parsePermissionRequest,
   parseSessionUpdateEvent,
   sessionUpdateIsReplay,
+  TOOL_CALL_CONTENT_TRUNCATION_MARKER,
   toolCallVisibleOutputChanged,
   unreadToolCallUpdate,
   withTrackedChangedPaths,
@@ -2141,6 +2142,8 @@ interface ActiveAcpTurn {
   readonly liveCommandRows: Map<string, "stored" | "streaming">;
   /** Characters of tool output that arrived since the tool's row was stored; see `holdsOutput`. */
   readonly heldOutput: Map<string, number>;
+  /** Tools whose held output a `storeWhenQuiet` fiber watches. */
+  readonly quietWatches: Set<string>;
   readonly subagents: Map<string, ActiveAcpSubagent>;
   readonly subagentsBySessionId: Map<string, ActiveAcpSubagent>;
   readonly pendingSubagentNotifications: Map<string, Array<EffectAcpSchema.SessionNotification>>;
@@ -2348,7 +2351,7 @@ interface ActiveAcpSubagent {
   terminalStatusProjected: boolean;
   readonly toolState: Pick<
     ActiveAcpTurn,
-    "tools" | "toolUpdatesSkipped" | "toolStartedAt" | "heldOutput"
+    "tools" | "toolUpdatesSkipped" | "toolStartedAt" | "heldOutput" | "quietWatches"
   >;
   // ACP has no interrupted tool status; keep forced interruption across late updates.
   readonly interruptedToolIds: Set<string>;
@@ -2526,7 +2529,7 @@ function buildAcpStandardToolTurnItem(input: {
     }
     case "execute": {
       const exitCode = acpProjectedCommandExitCode(status, rawOutput);
-      const output = textFromUnknown(rawOutput) || textFromUnknown(toolCall.data.content);
+      const output = commandOutputText(toolCall);
       return {
         ...base,
         type: "command_execution",
@@ -2586,7 +2589,7 @@ function buildAcpStandardToolTurnItem(input: {
     default:
       if (projectAsCommandExecution) {
         const exitCode = acpProjectedCommandExitCode(status, rawOutput);
-        const output = textFromUnknown(rawOutput) || textFromUnknown(toolCall.data.content);
+        const output = commandOutputText(toolCall);
         return {
           ...base,
           type: "command_execution",
@@ -2770,6 +2773,10 @@ const TOOL_UPDATE_PERSIST_EVERY = 10;
 
 const OUTPUT_STORED_PER_CHUNK_CHARS = 16 * 1024;
 const OUTPUT_GROWTH_PER_STORE = 1 / 8;
+/** Below the parser's cut, so a tool that resends its whole output gets past it. */
+const OUTPUT_STORED_PER_SNAPSHOT_CHARS = 2 * 1024;
+/** Held output without a live stream is stored after this long without more of it. */
+const HELD_OUTPUT_QUIET_LIMIT = Duration.seconds(1);
 
 /**
  * Whether a chunk can wait for the row's next stored update. Each update repeats the whole
@@ -2793,6 +2800,117 @@ function holdsOutput(
 
 const toolOutputLength = (toolCall: AcpToolCallState): number =>
   textFromUnknown(toolCall.data.rawOutput ?? toolCall.data.content)?.length ?? 0;
+
+const commandOutputText = (tool: AcpToolCallState) =>
+  textFromUnknown(tool.data.rawOutput) || textFromUnknown(tool.data.content);
+
+// Comparing a slice is about nine times faster than `startsWith` on a few hundred kilobytes.
+const hasPrefix = (text: string, prefix: string) => text.slice(0, prefix.length) === prefix;
+
+/** What `after` adds to `before`; the parser cuts long output to a tail that moves forward. */
+function appendedText(before: string, after: string): string | undefined {
+  if (hasPrefix(after, before)) return after.slice(before.length);
+  if (!after.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER)) return undefined;
+  const tail = after.slice(TOOL_CALL_CONTENT_TRUNCATION_MARKER.length);
+  const seen = before.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER)
+    ? before.slice(TOOL_CALL_CONTENT_TRUNCATION_MARKER.length)
+    : before;
+  const head = tail.slice(0, 256);
+  let at = seen.indexOf(head);
+  // Repetitive output can match in many places; giving up only stores the row.
+  for (let tries = 0; at !== -1 && tries < 4; tries++) {
+    const kept = seen.slice(at);
+    if (hasPrefix(tail, kept)) return tail.slice(kept.length);
+    at = seen.indexOf(head, at + 1);
+  }
+  return undefined;
+}
+
+function blockText(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  const block = unknownRecord(entry);
+  if (block?.type === "content") return blockText(block.content);
+  return block?.type === "text" && typeof block.text === "string" ? block.text : undefined;
+}
+
+/** Characters the text in `after` gained, or undefined when anything else changed. */
+function textGrowth(before: unknown, after: unknown): number | undefined {
+  if (before === after) return 0;
+  if (typeof before === "string" && typeof after === "string") {
+    return appendedText(before, after)?.length;
+  }
+  if (Array.isArray(before) && Array.isArray(after)) {
+    // Bytes, which would be walked one by one.
+    if (before.length !== after.length && typeof after[0] === "number") return undefined;
+    // Output can grow by whole text blocks, and the parser drops the oldest ones.
+    const text = (list: unknown[]) => list.flatMap((entry) => blockText(entry) ?? []).join("\n");
+    const others = before.filter((entry) => blockText(entry) === undefined);
+    const nextOthers = after.filter((entry) => blockText(entry) === undefined);
+    return others.length === nextOthers.length &&
+      others.every((entry, index) => textGrowth(entry, nextOthers[index]) === 0)
+      ? appendedText(text(before), text(after))?.length
+      : undefined;
+  }
+  const from = unknownRecord(before);
+  const to = unknownRecord(after);
+  if (from === undefined || to === undefined) return undefined;
+  const keys = Object.keys(from);
+  if (keys.length !== Object.keys(to).length) return undefined;
+  let growth = 0;
+  for (const key of keys) {
+    const grown = key in to ? textGrowth(from[key], to[key]) : undefined;
+    if (grown === undefined) return undefined;
+    growth = Math.max(growth, grown);
+  }
+  return growth;
+}
+
+/**
+ * Like `holdsOutput`, for an agent that resends its whole output instead of a chunk. Undefined
+ * when the update is not plain output growth, so `shouldPersistToolUpdate` decides.
+ */
+function snapshotDelivery(
+  context: Pick<ActiveAcpTurn, "heldOutput" | "toolStartedAt" | "toolUpdatesSkipped">,
+  key: string,
+  previous: AcpToolCallState | undefined,
+  next: AcpToolCallState,
+  liveCommand: boolean,
+): "hold" | "store" | undefined {
+  if (
+    previous === undefined ||
+    !context.toolStartedAt.has(key) ||
+    previous.status !== next.status ||
+    (toolStatus(next.status) !== "running" && next.status !== "pending") ||
+    previous.title !== next.title ||
+    previous.kind !== next.kind ||
+    // The stored row still misses a skipped update, such as the final arguments.
+    (context.toolUpdatesSkipped.get(key) ?? 0) > 0
+  )
+    return undefined;
+  const { rawOutput, content, ...call } = previous.data;
+  const { rawOutput: nextRawOutput, content: nextContent, ...nextCall } = next.data;
+  // Metadata can turn a command into an MCP tool.
+  if (textGrowth(call, nextCall) !== 0) return undefined;
+  const rawGrowth = textGrowth(rawOutput, nextRawOutput);
+  if (rawGrowth === undefined) return undefined;
+  const contentGrowth = textGrowth(content, nextContent);
+  if (contentGrowth === undefined) return undefined;
+  const growth = Math.max(rawGrowth, contentGrowth);
+  // The agent repeated itself; counting that as skipped would store the next append.
+  if (growth === 0) return "hold";
+  const output = commandOutputText(next) ?? "";
+  // Live viewers get every append, so a command's row can wait from the start.
+  if (output.length <= (liveCommand ? 0 : OUTPUT_STORED_PER_SNAPSHOT_CHARS)) return "store";
+  const held = (context.heldOutput.get(key) ?? 0) + growth;
+  // A cut row stops growing, so a live command's waits until its whole tail is new.
+  const share =
+    liveCommand && output.startsWith(TOOL_CALL_CONTENT_TRUNCATION_MARKER)
+      ? 1
+      : OUTPUT_GROWTH_PER_STORE;
+  if (held >= output.length * share) return "store";
+  context.heldOutput.set(key, held);
+  return "hold";
+}
 
 // Agents can resend whole calls while streaming arguments.
 function shouldPersistToolUpdate(
@@ -5142,6 +5260,36 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
         });
 
+        /** The stored row is the only place this output shows, and quiet output is often a prompt. */
+        const storeWhenQuiet = Effect.fnUntraced(function* (
+          state: ActiveAcpSubagent["toolState"],
+          key: string,
+          store: Effect.Effect<void>,
+        ) {
+          if (state.quietWatches.has(key) || !state.heldOutput.has(key)) return;
+          state.quietWatches.add(key);
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* Effect.gen(function* () {
+            let held: number | undefined;
+            do {
+              held = state.heldOutput.get(key);
+              if (held === undefined) {
+                state.quietWatches.delete(key);
+                return;
+              }
+              yield* Effect.sleep(HELD_OUTPUT_QUIET_LIMIT);
+            } while (state.heldOutput.get(key) !== held);
+            // Agent updates run under the same permit, so an older row cannot follow a newer one.
+            yield* runRuntimeCallbackAtGeneration(
+              generation,
+              Effect.suspend(() => {
+                state.quietWatches.delete(key);
+                return state.heldOutput.has(key) ? store : Effect.void;
+              }),
+            );
+          }).pipe(Effect.ignoreCause, Effect.forkIn(sessionScope));
+        });
+
         const projectSubagentTool = Effect.fnUntraced(function* (
           subagent: ActiveAcpSubagent,
           sessionId: string,
@@ -5150,7 +5298,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             | Extract<EffectAcpSchema.SessionUpdate, { sessionUpdate: "tool_call_content_chunk" }>,
           projectedStatus?: ProjectedToolStatus,
           owner?: ActiveAcpTurn,
-        ) {
+        ): Effect.fn.Return<void> {
           const nativeTaskId = subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
           const key =
             sessionId === subagent.childSessionId
@@ -5178,8 +5326,29 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (merged.status === "failed" && subagent.interruptedToolIds.has(key))
             projectedStatus = "interrupted";
           context.tools.set(key, merged);
+          const delivery =
+            projectedStatus === undefined &&
+            chunkLength === 0 &&
+            !owner?.finalized &&
+            !acpSubagentStatusIsTerminal(subagent.task.status)
+              ? snapshotDelivery(context, key, previous, merged, false)
+              : undefined;
+          if (delivery === "hold") {
+            yield* storeWhenQuiet(
+              context,
+              key,
+              Effect.suspend(() => {
+                const tool = context.tools.get(key);
+                return tool === undefined || acpSubagentStatusIsTerminal(subagent.task.status)
+                  ? Effect.void
+                  : projectSubagentTool(subagent, sessionId, tool, toolStatus(tool.status));
+              }),
+            );
+            return;
+          }
           if (
             projectedStatus === undefined &&
+            delivery !== "store" &&
             ((chunkLength > 0 &&
               !owner?.finalized &&
               !acpSubagentStatusIsTerminal(subagent.task.status) &&
@@ -5899,6 +6068,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               toolUpdatesSkipped: new Map(),
               toolStartedAt: new Map(),
               heldOutput: new Map(),
+              quietWatches: new Set(),
             },
             interruptedToolIds: new Set(),
             toolSessionIds: new Map(),
@@ -7101,8 +7271,35 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return;
             }
           }
+          const live = context.liveCommandRows.has(toolCall.toolCallId);
+          const delivery =
+            stoppedStatus === undefined && !context.finalized
+              ? snapshotDelivery(context, toolCall.toolCallId, previous, toolCall, live)
+              : undefined;
+          if (delivery === "hold") {
+            const before = previous === undefined ? undefined : commandOutputText(previous);
+            const output = commandOutputText(toolCall) ?? "";
+            if (live && output !== before) {
+              yield* streamCommandOutput(context, toolCall, {
+                append: appendedText(before ?? "", output),
+              });
+              return;
+            }
+            if (!live) {
+              yield* storeWhenQuiet(
+                context,
+                toolCall.toolCallId,
+                Effect.suspend(() =>
+                  context.finalized ? Effect.void : storeHeldTool(context, toolCall.toolCallId),
+                ),
+              );
+            }
+            yield* rearmDeferredFinalize(context);
+            return;
+          }
           if (
             stoppedStatus === undefined &&
+            delivery !== "store" &&
             !shouldPersistToolUpdate(
               context,
               toolCall.toolCallId,
@@ -7417,6 +7614,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* rearmDeferredFinalize(context);
         });
 
+        const storeHeldTool = Effect.fnUntraced(function* (
+          context: ActiveAcpTurn,
+          toolCallId: string,
+        ): Effect.fn.Return<void> {
+          const tool = context.tools.get(toolCallId);
+          if (tool === undefined) return;
+          context.toolUpdatesSkipped.set(toolCallId, TOOL_UPDATE_PERSIST_EVERY);
+          yield* emitTool(context, tool);
+        });
+
         /**
          * Sends a chunk to viewers of a running command row without storing the row again. Every
          * stored update repeats the whole output, so storing each chunk grows with its square.
@@ -7425,25 +7632,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const streamCommandOutput = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           toolCall: AcpToolCallState,
-          chunk: string,
+          output: string | { readonly append: string | undefined },
         ) {
           const row = context.liveCommandRows.get(toolCall.toolCallId);
           if (row === undefined) return false;
           const snapshot = () =>
-            (
-              textFromUnknown(toolCall.data.rawOutput) ||
-              textFromUnknown(toolCall.data.content) ||
-              ""
-            ).slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS);
+            (commandOutputText(toolCall) ?? "").slice(-MAX_AGENT_TERMINAL_OUTPUT_CHARS);
           context.tools.set(toolCall.toolCallId, toolCall);
-          context.liveCommandRows.set(toolCall.toolCallId, "streaming");
+          const isChunk = typeof output === "string";
+          const chunk = isChunk ? output : output.append;
+          // `heldOutput` already marks a held snapshot for the final flush.
+          if (isChunk) context.liveCommandRows.set(toolCall.toolCallId, "streaming");
           yield* emitProviderEvent({
             type: "command_output.delta",
             driver,
             threadId: context.input.threadId,
             itemId: providerTurnItemId(`${context.nativeThreadId}:tool:${toolCall.toolCallId}`),
             // The first chunk after a stored update carries what the row already showed.
-            ...(row === "streaming" ? { chunk, snapshot } : { chunk: snapshot(), replace: true }),
+            ...(chunk !== undefined && (row === "streaming" || !isChunk)
+              ? { chunk, snapshot }
+              : { chunk: snapshot(), replace: true }),
           });
           yield* rearmDeferredFinalize(context);
           return true;
@@ -11321,10 +11529,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             row === "streaming" ? [toolCallId] : [],
           );
           for (const toolCallId of new Set([...streaming, ...context.heldOutput.keys()])) {
-            const tool = context.tools.get(toolCallId);
-            if (tool === undefined) continue;
-            context.toolUpdatesSkipped.set(toolCallId, TOOL_UPDATE_PERSIST_EVERY);
-            yield* emitTool(context, tool);
+            yield* storeHeldTool(context, toolCallId);
           }
           yield* mcpSessions.clearToolResults(context.input.threadId);
           yield* settlePendingPromptSteers(context, settledStatus);
@@ -13022,6 +13227,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               toolStartedAt: new Map(),
               liveCommandRows: new Map(),
               heldOutput: new Map(),
+              quietWatches: new Set(),
               subagents: new Map(),
               subagentsBySessionId: new Map(),
               pendingSubagentNotifications: new Map(),
