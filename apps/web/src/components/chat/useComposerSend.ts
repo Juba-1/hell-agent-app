@@ -1580,6 +1580,7 @@ export function useComposerSend(input: ComposerSendInput) {
       createdAt: messageCreatedAt,
       updatedAt: messageCreatedAt,
       streaming: false,
+      ...(compactBeforeSend ? { compactBeforeSend: true } : {}),
       ...(shouldQueueBehindActiveRun
         ? { inputIntent: "queued_turn" as const }
         : phase === "running" && dispatchMode === "steer"

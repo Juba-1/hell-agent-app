@@ -1196,6 +1196,7 @@ export function NewTaskDraftScreen(props: {
         respondingUserInputId={null}
         connectionStateLabel={connectionState}
         activeThreadBusy={false}
+        sentTurnPending={false}
         canStopThread={false}
         queuedRunEdit={null}
         composerDraftKey={flow.draftKey}
