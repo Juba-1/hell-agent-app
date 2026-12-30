@@ -31,6 +31,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { deriveThreadArrangementSizing } from "../../lib/layout";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { threadRowPermissionsAtom } from "../../state/thread-row-permissions-atom";
 import {
   steadyNavigationThreadShellsAtom,
   steadyShellsHoldingAtom,
@@ -199,6 +200,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
+  const rowPermissions = useAtomValue(threadRowPermissionsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
@@ -505,6 +507,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                     dropBusy,
                     pendingOrder,
                     listEnvironments,
+                    rowPermissions,
                     planners,
                     configs,
                     activeAutoSorted,
@@ -532,6 +535,8 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           name: "pinned" | "active" | "settled";
                           label: string;
                         }>((section) => {
+                          if (!rowPermissions.get(thread.environmentId)?.canOperateThread)
+                            return [];
                           if (section === item.section) return [];
                           const label = threadDragAction(item.section, section, m);
                           if (!label) return [];

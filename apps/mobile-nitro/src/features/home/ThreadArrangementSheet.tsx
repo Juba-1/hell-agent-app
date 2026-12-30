@@ -39,6 +39,7 @@ import type { ScrollViewContent as ScrollViewContentRef } from "nitro-ui-rendere
 import { useMessages } from "../../i18n/messages.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import {
+  environmentOperateScopesAtom,
   environmentServerConfigsAtom,
   threadListEnvironmentsAtom,
   useThreadListNow,
@@ -219,6 +220,7 @@ export function ThreadArrangementSheet() {
   const holdingEnvironmentIds = useAtomValue(steadyShellsHoldingEnvironmentIdsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
+  const operateScopes = useAtomValue(environmentOperateScopesAtom);
   const pendingOrder = useAtomValue(pendingThreadOrderAtom);
   const dropBusy = useAtomValue(threadDropBusyAtom);
   const workingShelfEnabled = useAtomValue(preferencesAtom, (prefs) => prefs.workingShelfEnabled);
@@ -516,7 +518,7 @@ export function ThreadArrangementSheet() {
               const canMoveUp = thread ? planner?.(item.key, "up") != null : false;
               const canMoveDown = thread ? planner?.(item.key, "down") != null : false;
               const menuItems: MenuEntry[] = [];
-              if (thread) {
+              if (thread && operateScopes.get(thread.environmentId)?.canOperate) {
                 if (canMoveUp) {
                   menuItems.push({
                     id: "up",
