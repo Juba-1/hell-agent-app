@@ -15,6 +15,8 @@ import type { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntim
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 
+import { makeProviderFailure } from "./failure.ts";
+
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16_000;
 const HANDOFF_BYTE_CAP = 64_000;
 export const handoffTokenCapConfig = Config.Int("T3CODE_CONTEXT_HANDOFF_TOKEN_CAP").pipe(
@@ -341,6 +343,7 @@ const REFERENCE_KINDS = new Set(["dynamic_tool", "web_search"]);
 export function selectHistory(input: {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
   readonly coverage: string;
+  readonly deferErrorCopies?: (message: OrchestrationV2HistoricalMessage) => boolean;
   readonly omittedItems?: number;
   readonly omittedItemIds?: ReadonlyArray<string>;
   readonly budget: number;
@@ -449,11 +452,61 @@ export function selectHistory(input: {
   );
   tryAdd(messages.findLastIndex((message) => message.kind === "file_change"));
   addAttached();
+  const runKey = (message: OrchestrationV2HistoricalMessage) =>
+    JSON.stringify([message.threadId, message.runId, message.providerThreadId]);
+  const failuresByRun = Map.groupBy(
+    messages.filter((message) => message.kind === "error"),
+    runKey,
+  );
+  // Claude also stores an API error as a reply with the full text; its failure keeps 500 characters.
+  const isFailure = (message: OrchestrationV2HistoricalMessage) => {
+    if (message.kind === "error") return true;
+    const failures =
+      message.kind === "assistant_message" ? failuresByRun.get(runKey(message)) : undefined;
+    if (failures === undefined) return false;
+    // Failures stored before T3 named the CLI in them have no prefix.
+    const texts = [undefined, "Claude Code"].map(
+      (quotedFrom) => makeProviderFailure({ message: message.text, quotedFrom }).message,
+    );
+    return failures.some((failure) =>
+      texts.some(
+        (text) =>
+          text === failure.text || (failure.text.length >= 490 && text.startsWith(failure.text)),
+      ),
+    );
+  };
+  // Only a failure that fit can stand in for earlier copies from the same provider thread.
+  const selectedErrors = new Set<string>();
+  const repeatedErrors: Array<number> = [];
   for (let index = messages.length - 1; index >= 0; index--) {
-    if (isTurn(messages[index]!)) tryAdd(index);
+    const message = messages[index]!;
+    if (!isTurn(message) || message.text.length > remaining) continue;
+    if (
+      message.providerThreadId === null ||
+      !input.deferErrorCopies?.(message) ||
+      !isFailure(message)
+    ) {
+      tryAdd(index);
+      continue;
+    }
+    const key = JSON.stringify([
+      message.threadId,
+      message.providerThreadId,
+      message.kind,
+      message.text,
+    ]);
+    if (selectedErrors.has(key)) {
+      repeatedErrors.push(index);
+      continue;
+    }
+    tryAdd(index);
+    if (selected.has(index)) selectedErrors.add(key);
   }
   addAttached();
-  for (let index = messages.length - 1; index >= 0; index--) tryAdd(index);
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (!isTurn(messages[index]!)) tryAdd(index);
+  }
+  for (const index of repeatedErrors) tryAdd(index);
   const omittedItemIds = messages
     .filter((_, index) => !selected.has(index))
     .map((message) => message.itemId);
