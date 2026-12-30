@@ -7,6 +7,7 @@ import { Image, ScrollView, ScrollViewContent, Text, View } from "nitro-ui-rende
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
 
 import { useMessages } from "../../i18n/messages.ts";
+import { useFontScale } from "../../platform/deviceSignals.ts";
 import { t3Platform } from "../../platform/native.ts";
 import { useAssetUrlState } from "../../state/assets.ts";
 import {
@@ -384,6 +385,8 @@ export function AttachmentStrip(props: {
 }
 
 const COMPACT_TILE = 30;
+// The largest text scale at which a two-digit count still fits the tile.
+const COMPACT_COUNT_MAX_SCALE = 1.25;
 
 /** A failed upload on a compact tile: tap it to retry. */
 function CompactUploadBadge(props: {
@@ -429,6 +432,7 @@ export function CompactAttachments(props: {
   const theme = useTheme();
   const m = useMessages();
   const rest = props.attachments.length - props.limit;
+  const fontScale = useFontScale();
   return (
     <View
       layout={{ height: 44, flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: 4 }}
@@ -496,7 +500,11 @@ export function CompactAttachments(props: {
           }}
           style={{ background: theme.subtle, cornerRadius: 8 }}
         >
-          <Text fontSize={11} fontWeight="bold" color={theme.muted}>
+          <Text
+            fontSize={11 * Math.min(1, COMPACT_COUNT_MAX_SCALE / fontScale)}
+            fontWeight="bold"
+            color={theme.muted}
+          >
             {`+${rest}`}
           </Text>
         </View>
