@@ -17,7 +17,7 @@ import type {
   SpeechTranscriptionOptions,
 } from "@t3tools/contracts/speech";
 
-import { act, render, stubGlobal } from "../../test/render";
+import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
 import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
@@ -42,6 +42,8 @@ const mocks = vi.hoisted(() => ({
   canDictate: new Set<string>(),
   prepared: new Map<string, unknown>(),
   primaryEnvironmentId: "primary-env",
+  localHost: false,
+  statusGate: undefined as Promise<void> | undefined,
   statusRequests: [] as string[],
   statusUnavailable: false,
   statusTier: "accelerated" as "cpu" | "accelerated",
@@ -84,7 +86,10 @@ vi.mock("../state/session", () => ({
     return Option.some(prepared);
   },
 }));
-vi.mock("../state/clientHostEnvironment", () => ({ useIsClientHostEnvironment: () => false }));
+vi.mock("../state/clientHostEnvironment", () => ({
+  useIsClientHostEnvironment: (id: string | null) =>
+    mocks.localHost && id === mocks.primaryEnvironmentId,
+}));
 vi.mock("../state/environments", () => ({
   usePrimaryEnvironmentId: () => mocks.primaryEnvironmentId,
 }));
@@ -150,8 +155,9 @@ vi.mock("../lib/attachmentUploadQueue", () => ({ releaseDraftAttachments: vi.fn(
 vi.mock("@t3tools/client-runtime/voice-input", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@t3tools/client-runtime/voice-input")>()),
   getEnvironmentSpeechStatus: (prepared: PreparedConnection) =>
-    Effect.sync(() => {
+    Effect.promise(async () => {
       mocks.statusRequests.push(prepared.environmentId);
+      if (mocks.statusGate) await mocks.statusGate;
       if (mocks.statusUnavailable) throw new Error("Temporarily offline");
       return {
         supported: true,
@@ -259,6 +265,8 @@ function setup(options: { readonly destination?: string | null } = {}) {
   if (!options.destination) localStorage.removeItem("t3code:voice-audio-grant:v1");
   chooseTranscriptCleanup(false);
   mocks.primaryEnvironmentId = "primary-env";
+  mocks.localHost = false;
+  mocks.statusGate = undefined;
   mocks.connected = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
   mocks.voiceCapable = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
   mocks.cloudVoiceCapable.clear();
@@ -311,6 +319,7 @@ function Probe(props: {
     projectName: props.projectName,
     cleanup: props.cleanup,
     ownerKey: props.ownerKey ?? "draft",
+    inlineSetup: mocks.localHost,
     acceptsAudio: props.acceptsAudio === true,
     attachAudio: mocks.committed,
     persistentDraft: props.persistent
@@ -519,6 +528,32 @@ function catalogModel(
     state: "downloadable",
   };
 }
+
+it.each(["missing-model", "ready"] as const)(
+  "a slow first local status (%s) can start setup but never a late recording",
+  async (state) => {
+    setup();
+    mocks.localHost = true;
+    mocks.settings = { speechLanguage: "en" };
+    mocks.modelState = state;
+    mocks.models = [catalogModel(mocks.statusModelId, ["en"], true)];
+    const status = Promise.withResolvers<void>();
+    mocks.statusGate = status.promise;
+    await using _screen = await render(<Probe />);
+    using _timers = fakeTimers();
+    await act(() => {
+      void mocks.voice.start();
+    });
+    expect(mocks.statusRequests).toEqual([mocks.primaryEnvironmentId]);
+    await act(() => vi.advanceTimersByTime(10_000));
+    await act(() => status.resolve());
+    expect(mocks.voice.status).toMatchObject({ state });
+    if (state === "missing-model")
+      expect(mocks.download).toHaveBeenCalledExactlyOnceWith(mocks.statusModelId);
+    else expect(mocks.download).not.toHaveBeenCalled();
+    expect(mocks.microphoneRequests).toEqual([]);
+  },
+);
 
 it.each([["the browser prefers German", ["de-DE"], undefined, "auto", "accelerated"]])(
   "offers and downloads a German-capable model when %s",
