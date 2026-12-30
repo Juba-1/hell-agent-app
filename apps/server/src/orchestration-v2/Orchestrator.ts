@@ -15691,6 +15691,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    // Restart recovery finds a workflow step's prompt by its source, so only a user's message changes.
+    const editedSource =
+      command.creationSource === undefined || queuedMessage.createdBy !== "user"
+        ? {}
+        : { creationSource: command.creationSource };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     yield* emitEvent({
       type: "message.updated",
@@ -15703,6 +15708,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
         text,
         ...editedAttachments,
+        ...editedSource,
         ...(command.context ? { context: command.context } : {}),
         updatedAt: now,
       }),
@@ -15719,6 +15725,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text,
           ...editedAttachments,
+          ...editedSource,
           ...(command.context ? { context: command.context } : {}),
           updatedAt: now,
         }),
