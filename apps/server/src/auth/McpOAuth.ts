@@ -191,6 +191,8 @@ export interface AuthorizationRequest {
   readonly state: Redacted.Redacted<string> | undefined;
   readonly resource: string;
   readonly issuer: string;
+  /** The client requested `orchestration:read` without `orchestration:operate`. */
+  readonly readOnly: boolean;
 }
 
 interface PendingCode {
@@ -324,6 +326,7 @@ const make = Effect.gen(function* () {
         authorization.client.clientId,
         authorization.redirectUri,
         authorization.codeChallenge,
+        ...(authorization.readOnly ? ["read-only"] : []),
       ]),
     );
 
@@ -421,6 +424,8 @@ const make = Effect.gen(function* () {
     if (!sameResource(urls, request.resource)) {
       return yield* fail("invalid_target", `This server only issues tokens for ${urls.resource}.`);
     }
+    // Agents may send an empty scope or ones this server does not know; neither ends the sign-in.
+    const requestedScopes = request.scope?.split(" ") ?? [];
     return {
       client,
       redirectUri,
@@ -428,6 +433,9 @@ const make = Effect.gen(function* () {
       state,
       resource: urls.resource,
       issuer: urls.issuer,
+      readOnly:
+        requestedScopes.includes(AuthOrchestrationReadScope) &&
+        !requestedScopes.includes(AuthOrchestrationOperateScope),
     } satisfies AuthorizationRequest;
   });
 
@@ -517,6 +525,7 @@ const make = Effect.gen(function* () {
         });
       }
     }
+    if (input.authorization.readOnly) access = "read-only";
     const code = yield* mintCode(input.authorization, access, approvedAtRevocationCount);
     yield* Effect.logInfo("Approved an MCP client sign-in.", {
       client: input.authorization.client.name,

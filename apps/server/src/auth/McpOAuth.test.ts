@@ -428,6 +428,89 @@ it.effect("signs in with a pairing code and issues a token only /mcp accepts", (
   ),
 );
 
+it.effect("caps the grant at read-only when the client requests only orchestration:read", () =>
+  withRoutes((handler, auth) =>
+    Effect.gen(function* () {
+      const clientId = yield* registeredClientId(handler);
+      const params = { ...authorizeParams(clientId), scope: "orchestration:read offline_access" };
+      const owner = `Bearer ${(yield* auth.issueSession({ scopes: [...AuthStandardClientScopes] })).token}`;
+      const detailsFor = (request: Record<string, string>) =>
+        handler(postJson("/oauth/mcp/approval", request, owner)).pipe(
+          Effect.flatMap(
+            json<{
+              requestedAccess?: string;
+              csrfToken?: string;
+              oneClickAccess?: ReadonlyArray<string>;
+            }>,
+          ),
+        );
+
+      const details = yield* detailsFor(params);
+      expect(details.requestedAccess).toBe("read-only");
+      expect(details.oneClickAccess).toEqual(["read-only"]);
+
+      const plainFull = yield* auth.issuePairingCredential();
+      const levelAuto = yield* auth.issuePairingCredential({ access: "auto" });
+      const approvals = [
+        yield* decide(handler, params, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: plainFull.credential,
+        }),
+        yield* decide(handler, params, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: levelAuto.credential,
+        }),
+        yield* decide(
+          handler,
+          params,
+          { _tag: "browser-session", access: "full-access", csrfToken: details.csrfToken! },
+          owner,
+        ),
+      ];
+      for (const approved of approvals) {
+        expect(approved.status).toBe(200);
+        const code = new URL(approved.redirectTo!).searchParams.get("code")!;
+        const token = yield* handler(
+          at(
+            "/oauth/mcp/token",
+            form({
+              grant_type: "authorization_code",
+              code,
+              redirect_uri: params.redirect_uri,
+              client_id: clientId,
+              code_verifier: verifier,
+              resource: `${ORIGIN}/mcp`,
+            }),
+          ),
+        ).pipe(Effect.flatMap(json<{ access_token: string; scope: string }>));
+        expect(token.scope).toBe("orchestration:read");
+        const client = yield* auth.authenticateMcpClient(
+          HttpServerRequest.fromWeb(
+            at("/mcp", { headers: { authorization: `Bearer ${token.access_token}` } }),
+          ),
+        );
+        expect(client).toMatchObject({ access: "read-only" });
+      }
+
+      const replayedCsrf = yield* decide(
+        handler,
+        authorizeParams(clientId),
+        { _tag: "browser-session", access: "read-only", csrfToken: details.csrfToken! },
+        owner,
+      );
+      expect(replayedCsrf.status).toBe(400);
+
+      for (const scope of ["orchestration:read orchestration:operate", ""]) {
+        const uncapped = yield* detailsFor({ ...authorizeParams(clientId), scope });
+        expect(uncapped.requestedAccess).toBeUndefined();
+        expect(uncapped.oneClickAccess).toContain("full-access");
+      }
+    }),
+  ),
+);
+
 it.effect("signs in a hosted agent with an https callback that asked for a client secret", () =>
   withRoutes((handler, auth) =>
     Effect.gen(function* () {
