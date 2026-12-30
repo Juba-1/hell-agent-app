@@ -112,6 +112,7 @@ export const AntigravityProviderCapabilities = {
     ...AcpProviderCapabilities.tools,
     supportsMcpTools: true,
     supportsBackgroundWait: true,
+    mcpToolCallTimeoutMs: 180_000,
   },
   subagents: {
     ...AcpProviderCapabilities.subagents,
