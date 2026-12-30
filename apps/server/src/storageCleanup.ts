@@ -2630,31 +2630,48 @@ const make = Effect.gen(function* () {
             args: ["merge-base", "--is-ancestor", head.commitSha, base.commitSha],
             allowNonZeroExit: true,
           });
-          // A rebase or cherry-pick land rewrites SHAs; patch-equivalent commits still count.
-          // Merge commits have no patch id, so `--cherry-pick` never drops them.
-          const integrated =
-            ancestor.exitCode === 0 ||
+          const range = `${base.commitSha}...${head.commitSha}`;
+          // Merge commits have no patch id, so `--cherry-pick` never drops them: one is enough to
+          // skip the slow patch comparison. Both use the symmetric range, because with skewed
+          // commit dates `base..head` can list a merge that is already on the base. The probe reads
+          // the count per side: without a merge base, Git ignores a plain `--right-only`.
+          const hasUniqueMerge =
+            ancestor.exitCode === 1 &&
             (yield* git
               .execute({
-                operation: "StorageCleanup.integratedPatches",
+                operation: "StorageCleanup.uniqueMerge",
                 cwd: worktreePath,
-                args: [
-                  "rev-list",
-                  "--cherry-pick",
-                  "--right-only",
-                  `${base.commitSha}...${head.commitSha}`,
-                ],
+                args: ["rev-list", "--left-right", "--merges", "--count", range],
                 allowNonZeroExit: true,
-                appendTruncationMarker: true,
               })
               .pipe(
                 Effect.map(
                   (result) =>
                     result.exitCode === 0 &&
-                    !result.stdoutTruncated &&
-                    trimAsciiWhitespace(result.stdout) === "",
+                    /^\d+\t[1-9]\d*$/.test(trimAsciiWhitespace(result.stdout)),
                 ),
+                Effect.orElseSucceed(() => false),
               ));
+          // A rebase or cherry-pick land rewrites SHAs; patch-equivalent commits still count.
+          const integrated =
+            ancestor.exitCode === 0 ||
+            (!hasUniqueMerge &&
+              (yield* git
+                .execute({
+                  operation: "StorageCleanup.integratedPatches",
+                  cwd: worktreePath,
+                  args: ["rev-list", "--cherry-pick", "--right-only", range],
+                  allowNonZeroExit: true,
+                  appendTruncationMarker: true,
+                })
+                .pipe(
+                  Effect.map(
+                    (result) =>
+                      result.exitCode === 0 &&
+                      !result.stdoutTruncated &&
+                      trimAsciiWhitespace(result.stdout) === "",
+                  ),
+                )));
           eligible = !detached && integrated && unchangedApplies;
           if (eligible)
             removalReason =
