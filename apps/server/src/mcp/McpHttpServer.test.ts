@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -92,6 +93,16 @@ const layerEnvironment = Layer.succeed(ServerEnvironment.ServerEnvironment, {
 const layerSessionRegistry = McpSessionRegistry.layer.pipe(
   Layer.provide(layerEnvironment),
   Layer.provide(NodeCrypto.layer),
+);
+
+const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+  Layer.provideMerge(layerEnvironment),
+  Layer.provideMerge(Sqlite.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provideMerge(ManagedPolicy.layerTest()),
+  Layer.provideMerge(ServerEnvironment.layerIdentity),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-test-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
 const makeLayerMcpSupport = (prefix: string) =>
@@ -899,6 +910,114 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "a long tool call answers as an event stream before Node's fetch gives up, and stops with its client or session",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const registry = yield* McpSessionRegistry.McpSessionRegistry;
+        const issued = yield* registry.issue({
+          threadId: ThreadId.make("thread-provider"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          capabilities: new Set(["orchestration"]),
+        });
+        const outside = yield* auth.issueMcpClientSession({
+          label: "Outside agent",
+          access: "read-only",
+          peerLink: false,
+          client: { deviceType: "bot" },
+        });
+        const WaitToolkit = Toolkit.make(
+          Tool.make("wait", {
+            description: "Waits for the user.",
+            success: Schema.Struct({ answer: Schema.String }),
+          }),
+        );
+        const started = yield* Queue.unbounded<void>();
+        const stopped = yield* Queue.unbounded<void>();
+        let calls = 0;
+        const layerServer = McpHttpServer.layerMcpTransport(
+          McpHttpServer.toolkitRegistration(
+            WaitToolkit,
+            McpToolAccess.toLayer(WaitToolkit, {
+              wait: McpToolAccess.reads(() =>
+                Queue.offer(started, undefined).pipe(
+                  Effect.andThen(
+                    Effect.suspend(() =>
+                      calls++ === 0 ? Effect.sleep("299 seconds") : Effect.never,
+                    ),
+                  ),
+                  Effect.as({ answer: "approved" }),
+                  Effect.onInterrupt(() => Queue.offer(stopped, undefined)),
+                ),
+              ),
+            }),
+          ),
+        ).pipe(
+          Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+          Layer.provide(ServerSettings.layerTest()),
+        );
+        yield* HttpRouter.serve(layerServer, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const post = (headers: Record<string, string>, message: string) =>
+          httpClient.post("/mcp", {
+            headers: { accept: "application/json, text/event-stream", ...headers },
+            body: HttpBody.text(message, "application/json"),
+          });
+        const openCall = Effect.fnUntraced(function* (
+          headers: Record<string, string>,
+          meta = "{}",
+        ) {
+          const call = yield* post(
+            headers,
+            `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wait","arguments":{},"_meta":${meta}}}`,
+          ).pipe(Effect.forkChild);
+          yield* Queue.take(started);
+          yield* TestClock.adjust("299 seconds");
+          return yield* Fiber.join(call);
+        });
+
+        const agentCall = openCall(
+          {
+            authorization: issued.config.authorizationHeader,
+            "mcp-method": "tools/call",
+            "mcp-name": "wait",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          `{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"mcp-test","version":"1.0.0"}}`,
+        );
+        const body = yield* Effect.flatMap(agentCall, (response) => response.text);
+        expect(body).toMatch(/^: ping\n\n/);
+        expect(body).toMatch(
+          /\ndata: [^\n]*"structuredContent":\{"answer":"approved"\}[^\n]*\n\n$/,
+        );
+
+        const abandoned = yield* agentCall;
+        yield* abandoned.stream.pipe(Stream.take(1), Stream.runDrain);
+        yield* Queue.take(stopped);
+
+        const authorization = `Bearer ${outside.token}`;
+        const initialized = yield* post(
+          { authorization },
+          `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"mcp-test","version":"1.0.0"}}}`,
+        );
+        const revoked = yield* openCall({
+          authorization,
+          // This protocol leaves the method header unchecked, so it cannot exempt the call.
+          "mcp-method": "events/stream",
+          "mcp-protocol-version": "2025-06-18",
+          "mcp-session-id": initialized.headers["mcp-session-id"]!,
+        });
+        yield* auth.revokeSession(outside.sessionId);
+        yield* Stream.runDrain(revoked.stream);
+        yield* Queue.take(stopped);
+      }),
+    ).pipe(Effect.provide(layerAuth.pipe(Layer.provideMerge(NodeHttpServer.layerTest)))),
+);
+
 it.effect("answers 2026-07-28 discovery and keeps 2025-06-18 as the initialize fallback", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1306,15 +1425,6 @@ it.effect("admits provider and OAuth client credentials and points only clients 
 it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
   const messages: Array<unknown> = [];
   const logger = Logger.make(({ message }) => messages.push(message));
-  const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
-    Layer.provideMerge(layerEnvironment),
-    Layer.provideMerge(Sqlite.layerMemory),
-    Layer.provide(ServerSecretStore.layer),
-    Layer.provideMerge(ManagedPolicy.layerTest()),
-    Layer.provideMerge(ServerEnvironment.layerIdentity),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-header-test-" })),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-  );
   return Effect.scoped(
     Effect.gen(function* () {
       const auth = yield* EnvironmentAuth.EnvironmentAuth;
