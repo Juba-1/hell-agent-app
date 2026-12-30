@@ -316,6 +316,8 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
             return afterScan('{"location":{"directory":"/work"},"data":[]}');
           case "/api/model/default":
             return afterScan('{"location":{"directory":"/work"}}');
+          case "/api/plugin":
+            return json(OPENCODE_2_WORKSPACE_RESPONSES["/api/plugin"].body);
           case "/api/command":
             return json(OPENCODE_2_WORKSPACE_RESPONSES["/api/command"].body);
           case "/api/skill":
@@ -525,7 +527,9 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           const body =
             path === "/api/info"
               ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
-              : { location: { directory: "/work" }, data: [] };
+              : path === "/api/plugin"
+                ? JSON.parse(OPENCODE_2_WORKSPACE_RESPONSES["/api/plugin"].body)
+                : { location: { directory: "/work" }, data: [] };
           return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
         });
         const runtime = {
@@ -613,7 +617,9 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           const body =
             path === "/api/info"
               ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
-              : { location: { directory: "/work" }, data: [] };
+              : path === "/api/plugin"
+                ? JSON.parse(OPENCODE_2_WORKSPACE_RESPONSES["/api/plugin"].body)
+                : { location: { directory: "/work" }, data: [] };
           return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
         });
         const slowColdRuntime = {
