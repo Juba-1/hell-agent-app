@@ -289,6 +289,8 @@ export function ConfirmRow(props: {
   readonly title: string;
   readonly confirmTitle: string;
   readonly detail?: string;
+  /** Spins while the confirmed action runs. Set `disabled` too to ignore taps. */
+  readonly busy?: boolean;
   readonly disabled?: boolean;
   readonly destructive?: boolean;
   /** Runs on the first tap, for an action that must confirm exactly what was shown then. */
@@ -329,6 +331,7 @@ export function ConfirmRow(props: {
           {props.detail}
         </Text>
       )}
+      {props.busy === true ? <ActivityIndicator /> : null}
     </View>
   );
   if (props.disabled === true) return content;
