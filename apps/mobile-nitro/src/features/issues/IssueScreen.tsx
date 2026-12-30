@@ -351,6 +351,7 @@ function Reactions(props: {
     <ReactionPills
       reactions={props.reactions}
       canReact={props.canReact}
+      subjectKey={props.subjectId ?? ""}
       onReact={async (content, reacted) =>
         (
           await runAtomCommand(

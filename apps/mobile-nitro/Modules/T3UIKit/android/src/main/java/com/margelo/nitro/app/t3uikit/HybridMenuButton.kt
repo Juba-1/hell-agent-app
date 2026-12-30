@@ -2,6 +2,7 @@ package com.margelo.nitro.app.t3uikit
 
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewConfiguration
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
@@ -25,6 +26,13 @@ private constructor(
 
   override var opensOnLongPress: Boolean = false
 
+  override var resetKey: String = ""
+    set(value) {
+      if (field == value) return
+      field = value
+      openMenu?.dismiss()
+    }
+
   private var onSelectListener: Callback<(id: String) -> Unit>? = null
   private var onPressListener: Callback<() -> Unit>? = null
 
@@ -36,15 +44,22 @@ private constructor(
     onPressListener = listener
   }
 
+  private var openMenu: T3Menu? = null
+
   private fun showPopup() {
     val sections = filterMenuSections(items.toList())
     val view = nativeState.view
     // A menu over a whole row belongs to the value at the row's end.
     val gravity = if (!opensOnLongPress && view.width > view.rootView.width / 2) Gravity.END else Gravity.START
-    val menu = T3Menu.show(view, sections, gravity = gravity, onDismiss = { feedback.open = false }) { id ->
-      onSelectListener?.callAndForget(id)
+    val onDismiss = {
+      openMenu = null
+      feedback.open = false
     }
-    if (menu != null) feedback.open = true
+    openMenu =
+      T3Menu.show(view, sections, gravity = gravity, onDismiss = onDismiss) { id ->
+        onSelectListener?.callAndForget(id)
+      } ?: return
+    feedback.open = true
   }
 
   private val feedback = MenuTriggerFeedback(nativeState.view)
@@ -72,6 +87,15 @@ private constructor(
         false
       }
     }
+    view.addOnAttachStateChangeListener(
+      object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(attached: View) = Unit
+
+        override fun onViewDetachedFromWindow(detached: View) {
+          openMenu?.dismiss()
+        }
+      },
+    )
     // JavaScript shares the main thread, so a busy app can take the release before Android's
     // long-press timer. The touch's own times still tell a hold from a tap.
     view.setOnTouchListener { _, event ->

@@ -299,7 +299,7 @@ export function PendingTaskRow(props: {
           : {})}
         onAction={handleAction}
       >
-        <ContextMenu items={menu} onSelect={(id) => void handleAction(id)}>
+        <ContextMenu items={menu} resetKey={task.key} onSelect={(id) => void handleAction(id)}>
           {row}
         </ContextMenu>
       </SwipeActions>

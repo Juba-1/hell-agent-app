@@ -65,6 +65,7 @@ import {
   pullRequestListKey,
   pullRequestListNotices,
   pullRequestListQueryAtom,
+  scopedPullRequestListKey,
 } from "./pullRequestList.ts";
 import { PullRequestListFilters, usePullRequestListFilters } from "./PullRequestListFilters.tsx";
 import {
@@ -109,6 +110,7 @@ const PullRequestRow = memo(function PullRequestRow(props: Rows["pullRequest"]) 
   return (
     <ContextMenu
       items={menuItems}
+      resetKey={scopedPullRequestListKey(entry)}
       onSelect={(id) => selectPullRequestRowAction(navigation, entry, id, splitRole)}
     >
       <PullRequestListRow
