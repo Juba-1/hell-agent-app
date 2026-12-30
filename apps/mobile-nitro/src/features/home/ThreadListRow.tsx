@@ -48,7 +48,7 @@ import {
   type ThreadRowProviderInstance,
 } from "@t3tools/client-runtime/state/thread-provider-instance";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { canSnooze, isIndefiniteSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { shouldRecedeThreadListRow } from "@t3tools/client-runtime/state/thread-status";
 import { requestThreadMessageJump } from "@t3tools/client-runtime/thread-message-jump";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -1284,6 +1284,8 @@ function ThreadListRowView(props: ThreadRowData) {
   const { item, context } = props;
   const { thread, variant } = item.item;
   const snoozedRow = item.item.snoozed;
+  // The infinity glyph renders far shorter than digits at the same size, so enlarge it per platform.
+  const snoozeIndefinite = thread.snoozedUntil !== null && isIndefiniteSnooze(thread.snoozedUntil);
   const project = context.project;
   const canOperate = context.canOperate;
   const denied = context.operateDenied;
@@ -1722,7 +1724,11 @@ function ThreadListRowView(props: ThreadRowData) {
             m,
           )}
           {snoozedRow && item.snoozeWakeLabelText ? (
-            <Text fontSize={12} color={tone.muted}>
+            <Text
+              fontSize={snoozeIndefinite ? 20 : 12}
+              lineHeight={snoozeIndefinite ? 16 : undefined}
+              color={tone.muted}
+            >
               {item.snoozeWakeLabelText}
             </Text>
           ) : null}
@@ -1843,7 +1849,11 @@ function ThreadListRowView(props: ThreadRowData) {
               size={12}
               color={tone.status === null ? theme.working : tone.muted}
             />
-            <Text fontSize={14} color={tone.status === null ? theme.working : tone.muted}>
+            <Text
+              fontSize={snoozeIndefinite ? 24 : 14}
+              lineHeight={snoozeIndefinite ? 20 : undefined}
+              color={tone.status === null ? theme.working : tone.muted}
+            >
               {item.snoozeWakeLabelText}
             </Text>
           </View>
