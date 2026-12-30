@@ -158,6 +158,8 @@ import {
   hasPendingBackgroundSubagent,
   isPullRequestWatchTask,
   pendingBackgroundTurnItems,
+  stoppingTurnEndsBackgroundWork,
+  WORKSPACE_PREPARATION_INPUT,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -1068,7 +1070,6 @@ function delegatedTasksStopEffect(command: {
   };
 }
 
-const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 /** How long automatic settlement waits for a queued turn to start. */
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
 const RUNTIME_REQUEST_DELIVERY_FAILED_MESSAGE =
@@ -15127,6 +15128,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* unattendedRefusal;
     }
+    // A held message runs only once released, so its place in the queue doesn't count yet.
+    const isAlreadyFirst = () =>
+      queuedRun.queueHeld !== true &&
+      queuedRunsInDeliveryOrder(projection).find(
+        (run) => !isAutomaticCompletionRun(projection, run),
+      )?.id === queuedRun.id;
     const releaseHold = Effect.gen(function* () {
       if (queuedRun.queueHeld !== true) return queuedRun;
       // Released first in line, a message that cannot start would keep the rest of the queue waiting.
@@ -15160,8 +15167,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (goalCommand !== null) {
         yield* ensureGoalCommandSupported(command, queuedMessage, modelSelection.instanceId);
       }
-      const stops =
+      const canStop =
         isLiveRun(target) && !(yield* stopReachedRun(command, command.threadId, target.id));
+      const { turnItems } = yield* loadProjectionForCommand(command, ["turnItems"], {
+        turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+        turnItemStatuses: ["pending", "running", "waiting"],
+      });
+      // Stopping would end the provider's background work too, so the compaction finishes first.
+      // Session probes don't fit here: some providers report their own running turn as pending work.
+      const waitsForCompaction =
+        canStop &&
+        stoppingTurnEndsBackgroundWork({
+          providerThreadId: target.providerThreadId,
+          providerThreads: projection.providerThreads,
+          turnItems,
+          runs: projection.runs,
+        });
+      if (waitsForCompaction && isAlreadyFirst()) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause:
+            "Background agents or commands are still running, so this message runs after the compaction.",
+        });
+      }
       return yield* stopRunForQueuedCommand({
         command,
         events,
@@ -15169,7 +15198,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection,
         queuedRun: yield* releaseHold,
         releasesHold: queuedRun.queueHeld === true,
-        targetRunId: stops ? target.id : undefined,
+        targetRunId: canStop && !waitsForCompaction ? target.id : undefined,
         reason: "Skipped compaction to send a queued message",
         now,
       });
@@ -15233,11 +15262,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         goalCommandStopsActiveRun(goalCommand, goal?.status ?? null) &&
         (targetMessage === undefined || !isNativeMaintenanceCommand(targetMessage)) &&
         !(yield* stopReachedRun(command, command.threadId, target.id));
-      const alreadyFirst =
-        queuedRunsInDeliveryOrder(projection).find(
-          (run) => !isAutomaticCompletionRun(projection, run),
-        )?.id === queuedRun.id;
-      if (!stops && alreadyFirst && queuedRun.queueHeld !== true) {
+      if (!stops && isAlreadyFirst()) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
