@@ -16,7 +16,7 @@ jobs:
       - run: pnpm install --frozen-lockfile || pnpm install
       - name: Rename web branding
         run: grep -rl "T3 Code" apps/web --include="*.tsx" --include="*.ts" --include="*.html" --include="*.json" | xargs sed -i "s/T3 Code/Juba Agent/g" || true
-      - run: pnpm build && pnpm --filter t3 build:bundle
+      - run: pnpm --filter @t3tools/web build && pnpm --filter t3 build && pnpm --filter t3 build:bundle
       - name: Sanity check server bundle
         run: for f in apps/server/dist/*.mjs; do node --check "$f" || exit 1; done
       - name: Package
