@@ -3,7 +3,11 @@
  * number. Notes, label events, linked merge requests and awards are separate endpoints, joined
  * into the detail.
  */
+import * as Cache from "effect/Cache";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
@@ -51,6 +55,13 @@ import {
 const KIND = IssueTrackerKind.make("gitlab");
 /** How many pages the timeline reads from each paged activity source. */
 const MAX_ACTIVITY_PAGES = 20;
+const MAX_LABEL_PAGES = 10;
+const MAX_CURSOR_LABELS_LENGTH = 2_048;
+
+interface ScopeLabels {
+  readonly names: ReadonlyArray<string>;
+  readonly truncated: boolean;
+}
 
 const CAPABILITIES: IssueCapabilities = {
   create: true,
@@ -97,10 +108,34 @@ function parseNumber(key: string): number | null {
   return /^[1-9]\d*$/.test(key) ? Number(key) : null;
 }
 
-/** A page cursor this tracker handed out, or null for anything it could not have issued. */
-function parsePage(cursor: string | undefined): number | null {
-  if (cursor === undefined) return 1;
-  return /^[1-9]\d{0,6}$/.test(cursor) ? Number(cursor) : null;
+const QueryLabelsJson = Schema.fromJsonString(Schema.Array(Schema.String));
+const encodeQueryLabelsJson = Schema.encodeSync(QueryLabelsJson);
+const decodeQueryLabelsJson = Schema.decodeUnknownOption(QueryLabelsJson);
+
+function encodeQueryLabels(queryLabels: ReadonlyArray<string>): string {
+  return Base64Url.encode(encodeQueryLabelsJson(queryLabels));
+}
+
+function decodeQueryLabels(raw: string): ReadonlyArray<string> | null {
+  const decoded = Base64Url.decodeString(raw);
+  if (Result.isFailure(decoded)) return null;
+  return Option.getOrNull(decodeQueryLabelsJson(decoded.success));
+}
+
+/**
+ * A page cursor this tracker handed out, or null for anything it could not have issued.
+ * Label-filtered listings carry `:l:<base64url>` so continuation pages keep the server-side
+ * `labels=` decision made on page 1. Bare page numbers remain valid legacy cursors.
+ */
+function parseIssuesCursor(
+  cursor: string | undefined,
+): { readonly page: number; readonly queryLabels: ReadonlyArray<string> | undefined } | null {
+  if (cursor === undefined) return { page: 1, queryLabels: undefined };
+  const match = /^([1-9]\d{0,6})(?::l:([\w-]+))?$/.exec(cursor);
+  if (match === null) return null;
+  const queryLabels = match[2] === undefined ? undefined : decodeQueryLabels(match[2]);
+  if (match[2] !== undefined && queryLabels === null) return null;
+  return { page: Number(match[1]), queryLabels: queryLabels ?? undefined };
 }
 
 /**
@@ -482,6 +517,88 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
           decode: (raw) => decodeTemplateJson(entry, raw),
         });
 
+    const readScopeLabels = Effect.fn("GitLabIssueTracker.readScopeLabels")(function* (input: {
+      readonly cwd: string;
+      readonly host: string;
+      readonly scope: string;
+    }): Effect.fn.Return<ScopeLabels, IssueTrackerError> {
+      const names: string[] = [];
+      let page = 1;
+      let truncated = false;
+      for (let count = 0; count < MAX_LABEL_PAGES; count++) {
+        const result = yield* read({
+          cwd: input.cwd,
+          host: input.host,
+          operation: "listIssues",
+          path: paged(`projects/${projectPath(input.scope)}/labels`, page),
+          includeHeaders: true,
+          decode: (raw) => {
+            const { body, nextPage } = splitPagedResponse(raw);
+            return Result.map(decodeProjectLabelsJson(body), (labels) => ({
+              labels,
+              nextPage: nextPage === undefined && labels.length >= PAGE_SIZE ? page + 1 : nextPage,
+            }));
+          },
+        });
+        for (const label of result.labels) names.push(label.name);
+        if (result.nextPage == null || result.nextPage <= page) break;
+        if (count + 1 === MAX_LABEL_PAGES) truncated = true;
+        page = result.nextPage;
+      }
+      return { names, truncated };
+    });
+
+    const labelCacheKey = (input: {
+      readonly cwd: string;
+      readonly host: string;
+      readonly scope: string;
+    }) => JSON.stringify([input.cwd, input.host, input.scope]);
+    // Share one in-flight label read per scope without retaining stale inventories across calls.
+    const labelReads = yield* Cache.makeWith(
+      (key: string) => {
+        const [cwd, host, scope] = JSON.parse(key) as [string, string, string];
+        return readScopeLabels({ cwd, host, scope });
+      },
+      { capacity: 256, timeToLive: () => Duration.zero },
+    );
+
+    /**
+     * GitLab's `labels` query parameter matches titles case-sensitively on PostgreSQL and ANDs
+     * them. Narrow server-side only when a live, complete scope label inventory proves a single
+     * spelling; incomplete inventories and multi-spelling labels fall back to the case-insensitive
+     * row filter so no case variant is dropped.
+     */
+    const resolveFilterLabels = Effect.fn("GitLabIssueTracker.resolveFilterLabels")(function* (
+      input: { readonly cwd: string; readonly host: string; readonly scope: string },
+      labels: ReadonlyArray<string>,
+    ): Effect.fn.Return<{
+      readonly queryLabels: ReadonlyArray<string>;
+      readonly impossible: boolean;
+    }> {
+      const scope = yield* Cache.get(labelReads, labelCacheKey(input)).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (scope === null || scope.truncated) return { queryLabels: [], impossible: false };
+      const byLower = new Map<string, string[]>();
+      for (const name of scope.names) {
+        const folded = name.toLowerCase();
+        const existing = byLower.get(folded);
+        if (existing === undefined) byLower.set(folded, [name]);
+        else if (!existing.includes(name)) existing.push(name);
+      }
+      const queryLabels: string[] = [];
+      const seen = new Set<string>();
+      for (const label of labels) {
+        const folded = label.toLowerCase();
+        if (seen.has(folded)) continue;
+        seen.add(folded);
+        const matches = byLower.get(folded);
+        if (matches === undefined) return { queryLabels: [], impossible: true };
+        if (matches.length === 1) queryLabels.push(matches[0]!);
+      }
+      return { queryLabels, impossible: false };
+    });
+
     return {
       kind: KIND,
       capabilities: CAPABILITIES,
@@ -489,12 +606,40 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
       getViewer: (input) => viewer({ cwd: input.cwd, host: input.host, operation: "getViewer" }),
 
       listIssues: Effect.fn("GitLabIssueTracker.listIssues")(function* (input) {
-        const page = parsePage(input.cursor);
-        if (page === null) {
+        const cursor = parseIssuesCursor(input.cursor);
+        if (cursor === null) {
           return yield* refused("listIssues", "The cursor was not one GitLab handed out.");
         }
         const perPage = Math.min(Math.max(input.limit, 1), PAGE_SIZE);
         const text = input.query?.trim() ?? "";
+        const labels = input.labels ?? [];
+        const wantedLabels = labels.map((label) => label.toLowerCase());
+        let queryLabels: ReadonlyArray<string> = [];
+        let encodedQueryLabels: string | null = null;
+        if (labels.length === 0) {
+          if (cursor.queryLabels !== undefined) {
+            return yield* refused("listIssues", "The cursor was not one GitLab handed out.");
+          }
+        } else if (cursor.queryLabels !== undefined) {
+          const uniqueFolded = new Set(cursor.queryLabels.map((label) => label.toLowerCase()));
+          if (
+            uniqueFolded.size !== cursor.queryLabels.length ||
+            cursor.queryLabels.some((label) => !wantedLabels.includes(label.toLowerCase()))
+          ) {
+            return yield* refused("listIssues", "The cursor was not one GitLab handed out.");
+          }
+          queryLabels = cursor.queryLabels;
+          encodedQueryLabels = encodeQueryLabels(queryLabels);
+        } else {
+          const resolved = yield* resolveFilterLabels(input, labels);
+          if (resolved.impossible) return { items: [], nextCursor: null };
+          queryLabels = resolved.queryLabels;
+          encodedQueryLabels = encodeQueryLabels(queryLabels);
+          if (encodedQueryLabels.length > MAX_CURSOR_LABELS_LENGTH) {
+            queryLabels = [];
+            encodedQueryLabels = encodeQueryLabels(queryLabels);
+          }
+        }
         const alsoAssignedTo =
           input.involvement === "assigned" && input.assignee !== undefined
             ? input.viewer.toLowerCase()
@@ -509,9 +654,7 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
             // GitLab's own `search` matches title and description, URL-encoded like every other
             // value here, so no text in it can become a parameter of its own.
             ...(text.length === 0 ? [] : [["search", text] as const]),
-            ...(input.labels === undefined || input.labels.length === 0
-              ? []
-              : [["labels", input.labels.join(",")] as const]),
+            ...(queryLabels.length === 0 ? [] : [["labels", queryLabels.join(",")] as const]),
             ...(input.assignee === undefined
               ? []
               : [["assignee_username", input.assignee] as const]),
@@ -519,18 +662,25 @@ export const make: Effect.Effect<IssueTrackerApi, never, GitLabCli.GitLabCli> = 
             ["sort", "desc"],
             ["with_labels_details", "true"],
             ["per_page", String(perPage)],
-            ["page", String(page)],
+            ["page", String(cursor.page)],
           ])}`,
           decode: decodeIssueListJson,
         }).pipe(
           Effect.map((list) => ({
-            items:
-              alsoAssignedTo === null
-                ? list.items
-                : list.items.filter((issue) =>
-                    issue.assignees.some((actor) => actor.login.toLowerCase() === alsoAssignedTo),
-                  ),
-            nextCursor: list.rawCount < perPage ? null : String(page + 1),
+            items: list.items.filter(
+              (issue) =>
+                wantedLabels.every((label) =>
+                  issue.labels.some((carried) => carried.name.toLowerCase() === label),
+                ) &&
+                (alsoAssignedTo === null ||
+                  issue.assignees.some((actor) => actor.login.toLowerCase() === alsoAssignedTo)),
+            ),
+            nextCursor:
+              list.rawCount < perPage
+                ? null
+                : encodedQueryLabels === null
+                  ? String(cursor.page + 1)
+                  : `${cursor.page + 1}:l:${encodedQueryLabels}`,
           })),
         );
       }),

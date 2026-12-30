@@ -91,6 +91,184 @@ describe("TanStackSourceIssueTracker", () => {
     });
   });
 
+  it.effect("matches single and multi-label filters case-insensitively", () => {
+    const { tracker, paths } = withApi({
+      "/repos/TanStack/ai/labels": [
+        { name: "bug", color: "d73a4a", description: null },
+        { name: "docs", color: "0075ca", description: null },
+      ],
+      "/repos/TanStack/ai/issues?label=docs&state=open": {
+        items: [
+          { ...row(10, "open", 20), labels: ["docs", "bug"] },
+          { ...row(11, "open", 10), labels: ["docs"] },
+        ],
+        next: null,
+      },
+      "/repos/TanStack/ai/issues?label=bug&state=open": {
+        items: [{ ...row(12, "open", 30), labels: ["bug"] }],
+        next: null,
+      },
+    });
+    return Effect.gen(function* () {
+      const issues = yield* tracker;
+      const multi = yield* issues.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["docs", "Bug"],
+        limit: 10,
+        sort: "created",
+      });
+      assert.deepStrictEqual(
+        multi.items.map((issue) => issue.key),
+        ["10"],
+      );
+      const single = yield* issues.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["Bug"],
+        limit: 10,
+        sort: "created",
+      });
+      assert.deepStrictEqual(
+        single.items.map((issue) => issue.key),
+        ["12"],
+      );
+      const missing = yield* issues.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["Bug", "missing"],
+        limit: 10,
+        sort: "created",
+      });
+      assert.deepStrictEqual(missing, { items: [], nextCursor: null });
+      // Each first-page label query reads live labels, and missing did not query /issues.
+      assert.deepStrictEqual(paths, [
+        "/repos/TanStack/ai/labels",
+        "/repos/TanStack/ai/issues?label=docs&state=open",
+        "/repos/TanStack/ai/labels",
+        "/repos/TanStack/ai/issues?label=bug&state=open",
+        "/repos/TanStack/ai/labels",
+      ]);
+
+      // When one repo carries both spellings, skip `?label=` narrowing so neither casing is lost.
+      const ambiguous = withApi({
+        "/repos/TanStack/ai/labels": [
+          { name: "Bug", color: "d73a4a", description: null },
+          { name: "bug", color: "d73a4a", description: null },
+        ],
+        "/repos/TanStack/ai/issues?state=open": {
+          items: [
+            { ...row(20, "open", 20), labels: ["Bug"] },
+            { ...row(21, "open", 10), labels: ["bug"] },
+            { ...row(22, "open", 5), labels: ["docs"] },
+          ],
+          next: null,
+        },
+      });
+      const both = yield* (yield* ambiguous.tracker).listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["Bug"],
+        limit: 10,
+        sort: "created",
+      });
+      assert.deepStrictEqual(
+        both.items.map((issue) => issue.key),
+        ["20", "21"],
+      );
+      assert.deepStrictEqual(ambiguous.paths, [
+        "/repos/TanStack/ai/labels",
+        "/repos/TanStack/ai/issues?state=open",
+      ]);
+
+      // Dynamic inventory changes: new labels appear without refresh, and continuations keep the
+      // page-1 `?label=` decision without re-reading `/labels` or ending early.
+      const dynamicPaths: Array<string> = [];
+      let liveLabels: Array<{ name: string; color: string | null; description: null }> = [
+        { name: "bug", color: "d73a4a", description: null },
+      ];
+      const dynamicApi = TanStackSourceApi.TanStackSourceApi.of({
+        request: (input) => {
+          dynamicPaths.push(input.path);
+          if (input.path === "/repos/TanStack/ai/labels") {
+            return Effect.succeed(JSON.stringify(liveLabels));
+          }
+          if (input.path === "/repos/TanStack/ai/issues?label=bug&state=open") {
+            return Effect.succeed(
+              JSON.stringify({ items: [{ ...row(30, "open", 30), labels: ["bug"] }], next: "p2" }),
+            );
+          }
+          if (input.path === "/repos/TanStack/ai/issues?label=bug&state=open&cursor=p2") {
+            return Effect.succeed(
+              JSON.stringify({ items: [{ ...row(31, "open", 20), labels: ["bug"] }], next: null }),
+            );
+          }
+          if (input.path === "/repos/TanStack/ai/issues?label=new&state=open") {
+            return Effect.succeed(
+              JSON.stringify({ items: [{ ...row(32, "open", 10), labels: ["new"] }], next: null }),
+            );
+          }
+          return Effect.die(`unexpected ${input.path}`);
+        },
+        response: () => Effect.die("unused"),
+      });
+      const dynamicTracker = yield* TanStackSourceIssueTracker.make.pipe(
+        Effect.provideService(TanStackSourceApi.TanStackSourceApi, dynamicApi),
+      );
+      const firstPage = yield* dynamicTracker.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["Bug"],
+        limit: 1,
+        sort: "created",
+      });
+      assert.deepStrictEqual(
+        firstPage.items.map((issue) => issue.key),
+        ["30"],
+      );
+      assert.isNotNull(firstPage.nextCursor);
+
+      // Remove `bug` and add `new` between pages: continuation still finishes page 2 with `label=bug`.
+      liveLabels = [{ name: "new", color: "0075ca", description: null }];
+      dynamicPaths.length = 0;
+      const secondPage = yield* dynamicTracker.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["Bug"],
+        limit: 1,
+        sort: "created",
+        cursor: firstPage.nextCursor!,
+      });
+      assert.deepStrictEqual(
+        secondPage.items.map((issue) => issue.key),
+        ["31"],
+      );
+      assert.deepStrictEqual(dynamicPaths, [
+        "/repos/TanStack/ai/issues?label=bug&state=open&cursor=p2",
+      ]);
+
+      // A newly added label is immediately found on page 1 without `refresh: true`.
+      const newlyAdded = yield* dynamicTracker.listIssues({
+        ...target,
+        involvement: "all",
+        state: "open",
+        labels: ["new"],
+        limit: 10,
+        sort: "created",
+      });
+      assert.deepStrictEqual(
+        newlyAdded.items.map((issue) => issue.key),
+        ["32"],
+      );
+    });
+  });
+
   it.effect("reads comments, events and the pull requests that fix it, hiding held entries", () => {
     const { tracker } = withApi({
       "/user": { username: "alice" },

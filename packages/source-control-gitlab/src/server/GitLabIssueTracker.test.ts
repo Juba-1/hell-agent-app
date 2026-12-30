@@ -396,7 +396,14 @@ describe("GitLabIssueTracker", () => {
     Effect.gen(function* () {
       const paths: string[] = [];
       const api = yield* tracker((args) => {
-        paths.push(args[1]!);
+        const path = args[1]!;
+        paths.push(path);
+        if (path.startsWith("projects/acme%2Fweb/labels?")) {
+          return encode([{ name: "bug" }, { name: "needs triage" }]);
+        }
+        if (path.includes("labels=")) {
+          return encode([{ ...ISSUE, labels: ["bug", "needs triage"] }]);
+        }
         return encode([ISSUE]);
       });
       const page = yield* api.listIssues({
@@ -413,7 +420,8 @@ describe("GitLabIssueTracker", () => {
       expect(paths[0]).toBe(
         "projects/acme%2Fweb/issues?state=opened&assignee_username=julius&order_by=updated_at&sort=desc&with_labels_details=true&per_page=1&page=3",
       );
-      // A named assignee takes the one parameter GitLab reads, so "assigned to me" drops rows here.
+      // A named assignee takes the one parameter GitLab reads, so "assigned to me" drops rows here,
+      // and merged candidate spellings resolve to the project's canonical label names.
       const both = yield* api.listIssues({
         cwd: "/w",
         host: "gitlab.com",
@@ -421,20 +429,242 @@ describe("GitLabIssueTracker", () => {
         state: "open",
         involvement: "assigned",
         viewer: "julius",
-        labels: ["bug", "needs triage"],
+        labels: ["Bug", "Needs Triage"],
         assignee: "theo",
         sort: "created",
         limit: 1,
       });
-      expect(paths[1]).toBe(
+      expect(paths.slice(1)).toEqual([
+        "projects/acme%2Fweb/labels?per_page=100&page=1",
         "projects/acme%2Fweb/issues?state=opened&labels=bug%2Cneeds%20triage&assignee_username=theo&order_by=created_at&sort=desc&with_labels_details=true&per_page=1&page=1",
-      );
+      ]);
       expect(both.items).toEqual([]);
+      // A label absent from the full project label list short-circuits without hitting /issues.
+      const missing = yield* api.listIssues({
+        cwd: "/w",
+        host: "gitlab.com",
+        scope: "acme/web",
+        state: "open",
+        involvement: "all",
+        labels: ["Bug", "missing"],
+        sort: "created",
+        limit: 1,
+      });
+      expect(missing).toEqual({ items: [], nextCursor: null });
+      expect(paths).toEqual([
+        "projects/acme%2Fweb/issues?state=opened&assignee_username=julius&order_by=updated_at&sort=desc&with_labels_details=true&per_page=1&page=3",
+        "projects/acme%2Fweb/labels?per_page=100&page=1",
+        "projects/acme%2Fweb/issues?state=opened&labels=bug%2Cneeds%20triage&assignee_username=theo&order_by=created_at&sort=desc&with_labels_details=true&per_page=1&page=1",
+        "projects/acme%2Fweb/labels?per_page=100&page=1",
+      ]);
       expect(page.items[0]?.key).toBe("42");
       // A host that ignores with_labels_details still sends names, which keep their chips.
       expect(page.items[0]?.labels).toEqual([{ name: "bug", color: null }]);
       expect(page.nextCursor).toBe("4");
     }),
+  );
+
+  it.effect("matches multi-spelling project and group labels without dropping case variants", () =>
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      const issues = [
+        { ...ISSUE, iid: 42, labels: ["bug", "p1"] },
+        { ...ISSUE, iid: 44, labels: ["Bug", "p1"] },
+        { ...ISSUE, iid: 45, labels: ["bug"] },
+        { ...ISSUE, iid: 46, labels: ["p1"] },
+      ];
+      const api = yield* tracker((args) => {
+        const path = args[1]!;
+        paths.push(path);
+        if (path.startsWith("projects/acme%2Fweb/labels?")) {
+          return encode([{ name: "Bug" }, { name: "bug" }, { name: "p1" }, { name: "p1" }]);
+        }
+        // GitLab matches comma-separated label titles case-sensitively and ANDs them.
+        const wanted = new URLSearchParams(path.split("?")[1])
+          .get("labels")
+          ?.split(",")
+          .filter((name) => name.length > 0);
+        return encode(
+          wanted === undefined
+            ? issues
+            : issues.filter((issue) => wanted.every((name) => issue.labels.includes(name))),
+        );
+      });
+      const base = {
+        cwd: "/w",
+        host: "gitlab.com",
+        scope: "acme/web",
+        state: "open",
+        involvement: "all",
+        sort: "created",
+        limit: 50,
+      } as const;
+
+      // Multi-spelling `Bug`/`bug` is omitted from `labels=` so neither spelling is dropped.
+      const single = yield* api.listIssues({ ...base, labels: ["Bug"] });
+      expect(single.items.map((item) => item.key)).toEqual(["42", "44", "45"]);
+      expect(paths).toEqual([
+        "projects/acme%2Fweb/labels?per_page=100&page=1",
+        "projects/acme%2Fweb/issues?state=opened&order_by=created_at&sort=desc&with_labels_details=true&per_page=50&page=1",
+      ]);
+
+      // Unambiguous `p1` (even when duplicated identically) still narrows server-side.
+      paths.length = 0;
+      const combined = yield* api.listIssues({ ...base, labels: ["Bug", "P1"] });
+      expect(combined.items.map((item) => item.key)).toEqual(["42", "44"]);
+      expect(paths).toEqual([
+        "projects/acme%2Fweb/labels?per_page=100&page=1",
+        "projects/acme%2Fweb/issues?state=opened&labels=p1&order_by=created_at&sort=desc&with_labels_details=true&per_page=50&page=1",
+      ]);
+
+      // Missing label still short-circuits without hitting /issues.
+      paths.length = 0;
+      const missing = yield* api.listIssues({ ...base, labels: ["Bug", "missing"] });
+      expect(missing).toEqual({ items: [], nextCursor: null });
+      expect(paths).toEqual(["projects/acme%2Fweb/labels?per_page=100&page=1"]);
+    }),
+  );
+
+  it.effect(
+    "revalidates label inventory across new listings and keeps narrowing stable across cursors",
+    () =>
+      Effect.gen(function* () {
+        const paths: string[] = [];
+        let failLabels = true;
+        let projectLabels = [{ name: "bug" }];
+        let issues = [
+          { ...ISSUE, iid: 100, labels: ["other"] },
+          { ...ISSUE, iid: 101, labels: ["bug"] },
+        ];
+        const api = yield* GitLabIssueTracker.make.pipe(
+          Effect.provide(
+            Layer.mock(GitLabCli.GitLabCli)({
+              execute: (input) => {
+                const path = input.args[1]!;
+                paths.push(path);
+                if (path.startsWith("projects/acme%2Fweb/labels?")) {
+                  if (failLabels) {
+                    return Effect.fail(
+                      new GitLabCli.GitLabCliTimeoutError({
+                        operation: "execute",
+                        command: "glab",
+                        cwd: "/w",
+                        timeoutMs: 1_000,
+                        cause: new Error("temporary labels outage"),
+                      }),
+                    );
+                  }
+                  return Effect.succeed(TestSourceControlHost.processOutput(encode(projectLabels)));
+                }
+                const params = new URLSearchParams(path.split("?")[1]);
+                const wanted = params
+                  .get("labels")
+                  ?.split(",")
+                  .filter((name) => name.length > 0);
+                const page = Number(params.get("page") ?? "1");
+                const perPage = Number(params.get("per_page") ?? "50");
+                const matched =
+                  wanted === undefined
+                    ? issues
+                    : issues.filter((issue) => wanted.every((name) => issue.labels.includes(name)));
+                const slice = matched.slice((page - 1) * perPage, page * perPage);
+                return Effect.succeed(TestSourceControlHost.processOutput(encode(slice)));
+              },
+            }),
+          ),
+        );
+        const base = {
+          cwd: "/w",
+          host: "gitlab.com",
+          scope: "acme/web",
+          state: "open",
+          involvement: "all",
+          sort: "created",
+          limit: 1,
+        } as const;
+
+        // Page 1 falls back to unfiltered listing when /labels fails; page 2 keeps unfiltered
+        // pagination even after /labels recovers so the matching issue on page 2 is not skipped.
+        const page1 = yield* api.listIssues({ ...base, labels: ["bug"] });
+        expect(page1.items).toEqual([]);
+        expect(page1.nextCursor).not.toBeNull();
+        failLabels = false;
+        paths.length = 0;
+        const page2 = yield* api.listIssues({
+          ...base,
+          labels: ["bug"],
+          cursor: page1.nextCursor!,
+        });
+        expect(page2.items.map((item) => item.key)).toEqual(["101"]);
+        expect(paths).toEqual([
+          "projects/acme%2Fweb/issues?state=opened&order_by=created_at&sort=desc&with_labels_details=true&per_page=1&page=2",
+        ]);
+
+        // A freshly created label (e.g. written by create/update) is immediately visible on the
+        // next listing without requiring an explicit refresh or cache expiry.
+        const beforeCreate = yield* api.listIssues({ ...base, limit: 10, labels: ["triage"] });
+        expect(beforeCreate).toEqual({ items: [], nextCursor: null });
+        projectLabels = [{ name: "bug" }, { name: "triage" }];
+        issues = [...issues, { ...ISSUE, iid: 102, labels: ["triage"] }];
+        const afterCreate = yield* api.listIssues({ ...base, limit: 10, labels: ["triage"] });
+        expect(afterCreate.items.map((item) => item.key)).toEqual(["102"]);
+      }),
+  );
+
+  it.effect(
+    "omits server-side label narrowing when the label inventory is truncated past the page cap",
+    () =>
+      Effect.gen(function* () {
+        const paths: string[] = [];
+        const issues = [
+          { ...ISSUE, iid: 42, labels: ["bug"] },
+          { ...ISSUE, iid: 44, labels: ["Bug"] },
+          { ...ISSUE, iid: 45, labels: ["other"] },
+        ];
+        const api = yield* tracker((args) => {
+          const path = args[1]!;
+          paths.push(path);
+          if (path.startsWith("projects/acme%2Fweb/labels?")) {
+            const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
+            // Pages 1-10 carry `bug` while `Bug` sits beyond the 10-page label read cap.
+            const body = page === 1 ? [{ name: "bug" }] : [{ name: `label-${page}` }];
+            return `HTTP/2 200\r\nX-Next-Page: ${page + 1}\r\n\r\n${encode(body)}`;
+          }
+          const wanted = new URLSearchParams(path.split("?")[1])
+            .get("labels")
+            ?.split(",")
+            .filter((name) => name.length > 0);
+          return encode(
+            wanted === undefined
+              ? issues
+              : issues.filter((issue) => wanted.every((name) => issue.labels.includes(name))),
+          );
+        });
+        const base = {
+          cwd: "/w",
+          host: "gitlab.com",
+          scope: "acme/web",
+          state: "open",
+          involvement: "all",
+          sort: "created",
+          limit: 50,
+        } as const;
+
+        // Even when selecting the exact observed spelling `bug`, omit `labels=` so an unseen
+        // `Bug` variant on a later label page is preserved by row-level filtering.
+        const exact = yield* api.listIssues({ ...base, labels: ["bug"] });
+        expect(exact.items.map((item) => item.key)).toEqual(["42", "44"]);
+        expect(paths.at(-1)).toBe(
+          "projects/acme%2Fweb/issues?state=opened&order_by=created_at&sort=desc&with_labels_details=true&per_page=50&page=1",
+        );
+
+        paths.length = 0;
+        const unseen = yield* api.listIssues({ ...base, labels: ["Bug"] });
+        expect(unseen.items.map((item) => item.key)).toEqual(["42", "44"]);
+        expect(paths.at(-1)).toBe(
+          "projects/acme%2Fweb/issues?state=opened&order_by=created_at&sort=desc&with_labels_details=true&per_page=50&page=1",
+        );
+      }),
   );
 
   it.effect.each([

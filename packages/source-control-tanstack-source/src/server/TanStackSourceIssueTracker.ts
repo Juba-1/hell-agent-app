@@ -11,7 +11,11 @@ import {
   type IssueTrackerApi,
   type TrackerIssueSummary,
 } from "@t3tools/source-control-core/server/IssueTracker";
+import * as Cache from "effect/Cache";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { definition } from "../shared/definition.ts";
@@ -94,6 +98,38 @@ const IssueDetail = Schema.Struct({
 type IssueDetail = typeof IssueDetail.Type;
 const Created = Schema.Struct({ number: Schema.Int });
 const PAGE_LIMIT = 5;
+const MAX_CURSOR_LABEL_LENGTH = 2_048;
+
+/**
+ * Label-filtered listings prefix the `Listing` cursor with `l:-:` (narrowing omitted) or
+ * `l:p<base64url>:` (narrowed to that exact label) so continuation pages keep the same `?label=`
+ * parameter as page 1 even if the scope's label inventory changes between pages.
+ */
+function parseIssuesCursor(cursor: string | undefined): {
+  readonly listingCursor: string | undefined;
+  readonly queryLabel: string | null | undefined;
+} | null {
+  if (cursor === undefined) return { listingCursor: undefined, queryLabel: undefined };
+  if (!cursor.startsWith("l:")) return { listingCursor: cursor, queryLabel: undefined };
+  const match = /^l:(-|p[\w-]+):(.+)$/u.exec(cursor);
+  if (match === null) return null;
+  const inner = match[2]!;
+  if (Listing.decodeCursor(inner) === null) return null;
+  if (match[1] === "-") return { listingCursor: inner, queryLabel: null };
+  const decoded = Base64Url.decodeString(match[1]!.slice(1));
+  if (Result.isFailure(decoded) || decoded.success.length === 0) return null;
+  return { listingCursor: inner, queryLabel: decoded.success };
+}
+
+function formatIssuesCursor(
+  listingCursor: string | null,
+  queryLabel: string | null,
+): string | null {
+  if (listingCursor === null) return null;
+  return queryLabel === null
+    ? `l:-:${listingCursor}`
+    : `l:p${Base64Url.encode(queryLabel)}:${listingCursor}`;
+}
 
 const issueUrl = (host: string, scope: string, number: number | string) =>
   `https://${host}/@${scope}/issues/${number}`;
@@ -230,6 +266,24 @@ export const make = Effect.gen(function* () {
     return yield* read(operation, input, { path }, IssueDetail);
   });
 
+  const readScopeLabels = Effect.fn("TanStackSourceIssueTracker.readScopeLabels")(function* (
+    target: IssueScopeTarget,
+  ): Effect.fn.Return<ReadonlyArray<string>, IssueTrackerError> {
+    const path = yield* base("listIssues", target);
+    const labels = yield* read("listIssues", target, { path: `${path}/labels` }, Json.SourceLabels);
+    return labels.map((label) => label.name);
+  });
+
+  const labelCacheKey = (input: IssueScopeTarget) => JSON.stringify([input.host, input.scope]);
+  // Share one in-flight label read per scope without retaining stale inventories across calls.
+  const labelReads = yield* Cache.makeWith(
+    (key: string) => {
+      const [host, scope] = JSON.parse(key) as [string, string];
+      return readScopeLabels({ cwd: "", host, scope });
+    },
+    { capacity: 256, timeToLive: () => Duration.zero },
+  );
+
   const tracker: IssueTrackerApi = {
     kind: KIND,
     capabilities: CAPABILITIES,
@@ -240,11 +294,52 @@ export const make = Effect.gen(function* () {
 
     listIssues: Effect.fn("TanStackSourceIssueTracker.listIssues")(function* (input) {
       const path = yield* base("listIssues", input);
+      const parsedCursor = parseIssuesCursor(input.cursor);
+      if (parsedCursor === null) {
+        return yield* failure("listIssues", "The cursor was not one TanStack Source handed out.");
+      }
       const query = new URLSearchParams();
       if (input.query?.trim()) query.set("query", input.query.trim());
-      // Source narrows by one label; the rest are matched below.
-      const [label, ...moreLabels] = input.labels ?? [];
-      if (label !== undefined) query.set("label", label);
+      // Source narrows by one label; every label is matched case-insensitively below.
+      const labels = input.labels ?? [];
+      const wantedLabels = labels.map((name) => name.toLowerCase());
+      let queryLabel: string | null = null;
+      if (labels.length === 0) {
+        if (parsedCursor.queryLabel !== undefined) {
+          return yield* failure("listIssues", "The cursor was not one TanStack Source handed out.");
+        }
+      } else if (parsedCursor.queryLabel !== undefined) {
+        if (
+          parsedCursor.queryLabel !== null &&
+          !wantedLabels.includes(parsedCursor.queryLabel.toLowerCase())
+        ) {
+          return yield* failure("listIssues", "The cursor was not one TanStack Source handed out.");
+        }
+        queryLabel = parsedCursor.queryLabel;
+      } else {
+        const scopeLabels = yield* Cache.get(labelReads, labelCacheKey(input)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (scopeLabels !== null) {
+          const byLower = new Map<string, string[]>();
+          for (const name of scopeLabels) {
+            const folded = name.toLowerCase();
+            const existing = byLower.get(folded);
+            if (existing === undefined) byLower.set(folded, [name]);
+            else if (!existing.includes(name)) existing.push(name);
+          }
+          if (wantedLabels.some((name) => !byLower.has(name))) {
+            return { items: [], nextCursor: null };
+          }
+          const narrow = wantedLabels
+            .map((name) => byLower.get(name)!)
+            .find((matches) => matches.length === 1)?.[0];
+          if (narrow !== undefined && Base64Url.encode(narrow).length <= MAX_CURSOR_LABEL_LENGTH) {
+            queryLabel = narrow;
+          }
+        }
+      }
+      if (queryLabel !== null) query.set("label", queryLabel);
       // An explicit assignee narrows on Source; being assigned too is checked on the rows.
       if (input.assignee !== undefined) query.set("assignee", input.assignee);
       else if (input.involvement === "assigned") query.set("assignee", "@me");
@@ -253,7 +348,7 @@ export const make = Effect.gen(function* () {
       const viewer = input.involvement === "all" ? null : input.viewer.toLowerCase();
       const listing = yield* Listing.readMerged({
         states: input.state === "all" ? ["open", "closed"] : [input.state],
-        cursor: input.cursor,
+        cursor: parsedCursor.listingCursor,
         limit: Math.max(1, input.limit),
         maxPages: PAGE_LIMIT,
         readPage: (state, page) => {
@@ -264,7 +359,9 @@ export const make = Effect.gen(function* () {
         },
         keep: (issue) =>
           (issue.moderation === undefined || issue.moderation === "visible") &&
-          moreLabels.every((name) => issue.labels?.includes(name) === true) &&
+          wantedLabels.every(
+            (name) => issue.labels?.some((carried) => carried.toLowerCase() === name) === true,
+          ) &&
           (input.involvement !== "assigned" ||
             input.assignee === undefined ||
             (issue.assignees ?? []).some(
@@ -273,7 +370,8 @@ export const make = Effect.gen(function* () {
       });
       return {
         items: listing.items.map((issue) => toSummary(issue, input)),
-        nextCursor: listing.next,
+        nextCursor:
+          labels.length === 0 ? listing.next : formatIssuesCursor(listing.next, queryLabel),
       };
     }),
 
