@@ -19,6 +19,7 @@ import type {
 
 import { act, render, stubGlobal } from "../../test/render";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
+import { ToastProvider } from "../components/ui/toast";
 import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
 import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 import {
@@ -144,7 +145,6 @@ vi.mock("../hooks/useSettings", () => ({
     }),
 }));
 vi.mock("./runEnvironmentSpeech", () => ({ runEnvironmentSpeech: Effect.runPromise }));
-vi.mock("../components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 vi.mock("../hooks/showThreadUndoNotice", () => ({ showThreadUndoNotice: vi.fn() }));
 vi.mock("../lib/attachmentUploadQueue", () => ({ releaseDraftAttachments: vi.fn() }));
 vi.mock("@t3tools/client-runtime/voice-input", async (importOriginal) => ({
@@ -914,3 +914,55 @@ it("keeps a raw recording in its thread draft while a question prompt takes the 
     localStorage.removeItem(key);
   }
 });
+
+it.each(["live", "stored"])(
+  "keeps a downloadable WAV when the %s draft rejects it",
+  async (draft) => {
+    setup({ destination: "env-a" });
+    const key = "t3code:voice-raw-audio:v1";
+    localStorage.setItem(key, "true");
+    try {
+      const attachStored = vi.fn(() => {
+        throw new Error("File too large");
+      });
+      const view = (ownerKey: string) => (
+        <ToastProvider>
+          <Probe ownerKey={ownerKey} persistent acceptsAudio attachStoredAudio={attachStored} />
+          <GlobalVoiceInputIndicator />
+        </ToastProvider>
+      );
+      await using screen = await render(view("thread-a"));
+      await act(() => mocks.voice.start());
+      const samples = new Float32Array([0.5, -0.5]);
+      using _fetch = stubGlobal("fetch", async () => new Response(samples.buffer));
+      if (draft === "stored") {
+        await screen.rerender(view("thread-b"));
+        await page.getByRole("button", { name: "Stop voice input" }).click();
+      } else {
+        mocks.committed.mockRejectedValueOnce(new Error("File too large"));
+        await act(() => mocks.voice.stop());
+        expect(mocks.voice.state.phase).toBe("error");
+      }
+      const download = page.getByRole("button", { name: "Download" });
+      await expect.element(download).toBeVisible();
+      using click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+      using create = vi.spyOn(URL, "createObjectURL");
+      await download.click();
+      expect(click).toHaveBeenCalledOnce();
+      const file = create.mock.calls[0]?.[0] as File;
+      expect(file.type).toBe("audio/wav");
+      expect(file.name).toMatch(/^recording-\d+\.wav$/);
+      const wav = new Uint8Array(await file.arrayBuffer());
+      expect(wav).toEqual(encodeSpeechWav(samples));
+      if (draft === "stored") {
+        expect(attachStored).toHaveBeenCalledWith(wav, expect.anything());
+        expect(mocks.committed).not.toHaveBeenCalled();
+      } else {
+        expect(mocks.committed.mock.calls[0]?.[0]).toEqual(wav);
+      }
+      expect(mocks.transcribeCalls).toEqual([]);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  },
+);
