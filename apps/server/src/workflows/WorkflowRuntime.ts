@@ -46,11 +46,8 @@ const definitionsOverride = Config.String("T3CODE_WORKFLOWS").pipe(Config.option
 
 // An editor saves in several writes, and a save from here is followed by its own file event.
 const RELOAD_SETTLE = "300 millis";
-// How often a change held back by unfinished runs, or an engine that did not start, is tried
-// again, so it goes in once the runs end or the failure clears.
-const HELD_RETRY = "15 seconds";
-// A folder that could not be listed is looked at again, since no file event may follow.
-const LIST_RETRY = "30 seconds";
+// A watch can silently miss edits. The same scan retries held changes and failed starts.
+const RESCAN_INTERVAL = "15 seconds";
 // A leading dot is how a file is kept out: a draft being checked, an editor's swap file.
 // One name in the folder, never a path: the name is also the key a save and a removal go by.
 const DEFINITION_FILE = /^[A-Za-z0-9_][\w.-]*\.(ts|mts|js|mjs)$/;
@@ -406,7 +403,6 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
   let between: ReadonlyArray<WorkflowDefinitionProblem> = [];
   /** Code files in the folder that are not loaded because of their name. */
   let misnamed: ReadonlyArray<WorkflowDefinitionProblem> = [];
-  let retrying = false;
   let unstarted = false;
   const state = yield* SubscriptionRef.make<{ revision: number; problem: string | null }>({
     revision: 0,
@@ -414,12 +410,13 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
   });
   const told = (problem: WorkflowDefinitionProblem) =>
     problem.file === undefined ? problem.message : `${problem.file}: ${problem.message}`;
-  const report = Effect.suspend(() => {
+  const problemNow = () => {
     const problems = [...broken.values(), ...[...held.values()].flat(), ...misnamed, ...between];
-    return SubscriptionRef.update(state, (current) => ({
-      revision: current.revision + 1,
-      problem: problems.length === 0 ? null : problems.map(told).join("\n"),
-    }));
+    return problems.length === 0 ? null : problems.map(told).join("\n");
+  };
+  const report = Effect.suspend(() => {
+    const problem = problemNow();
+    return SubscriptionRef.update(state, ({ revision }) => ({ revision: revision + 1, problem }));
   });
 
   const directoryMissing = yield* Ref.make(false);
@@ -535,8 +532,6 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
       .toSorted(([left], [right]) => left.localeCompare(right))
       .map(([name, definitions]) => ({ name, definitions }));
 
-  // Set once `reload` exists, which it schedules again; the indirection keeps its type inferred.
-  let retryLater: Effect.Effect<void> = Effect.void;
   /** Take in what changed in the folder, and run the result unless something is wrong with it. */
   const reload = Effect.fn("WorkflowRuntime.reload")(function* () {
     const listed = yield* Effect.option(entries);
@@ -545,7 +540,6 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
         "The workflows folder could not be read; its workflows stay as they are",
       );
       if (!(yield* Deferred.isDone(ready))) unread.add(directory);
-      yield* retryLater;
       return false;
     }
     const present = definitionNames(listed.value);
@@ -631,20 +625,27 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
         }
       }
     }
+    // What is left was so before any of these changes, so it holds none of them back.
+    const standing = problems.map((entry) => entry.problem);
+    const taking = [...pending.keys()].filter((name) => !held.has(name));
+    // An engine that did not start is tried again, as the runs it tripped on may have ended.
+    const booting = taking.length > 0 || unstarted;
+    if (!booting) {
+      between = standing;
+      // Each report restarts every watcher, so a rescan that found nothing new makes none.
+      if (!changed && !renamed && problemNow() === (yield* SubscriptionRef.get(state)).problem) {
+        return true;
+      }
+    }
     if (held.size > 0) {
       yield* Effect.logWarning("Some workflow definition changes were not taken", {
         problems: [...held.values()].flat(),
       });
     }
-    // What is left was so before any of these changes, so it holds none of them back.
-    const standing = problems.map((entry) => entry.problem);
     if (standing.length > 0) {
       yield* Effect.logWarning("Workflow definitions have problems", { problems: standing });
     }
-    const taking = [...pending.keys()].filter((name) => !held.has(name));
-    // An engine that did not start is tried again, as the runs it tripped on may have ended.
-    if (taking.length === 0 && !unstarted) {
-      between = standing;
+    if (!booting) {
       yield* report;
       return true;
     }
@@ -663,22 +664,6 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
     between = failed === null ? standing : [...standing, { message: failed }];
     yield* report;
     return true;
-  });
-
-  retryLater = Effect.suspend(() => {
-    if (retrying) return Effect.void;
-    retrying = true;
-    return Effect.suspend(() => {
-      retrying = false;
-      return lock.withPermits(1)(reload());
-    }).pipe(
-      Effect.delay(LIST_RETRY),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("Reloading workflow definitions failed", Cause.pretty(cause)),
-      ),
-      Effect.forkIn(outer),
-      Effect.asVoid,
-    );
   });
 
   yield* lock.withPermits(1)(reload());
@@ -713,32 +698,19 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
           ),
     ),
   );
+  const rescan = lock
+    .withPermits(1)(reload())
+    .pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Reloading workflow definitions failed", Cause.pretty(cause)),
+      ),
+    );
   yield* watchDirectoryPath(directory, watchFolder, Ref.getAndSet(directoryMissing, false)).pipe(
     Stream.debounce(RELOAD_SETTLE),
-    Stream.runForEach(() =>
-      lock
-        .withPermits(1)(reload())
-        .pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Reloading workflow definitions failed", Cause.pretty(cause)),
-          ),
-        ),
-    ),
+    Stream.runForEach(() => rescan),
     Effect.forkIn(outer),
   );
-
-  yield* Effect.sleep(HELD_RETRY).pipe(
-    Effect.andThen(
-      Effect.suspend(() =>
-        held.size > 0 || unstarted ? lock.withPermits(1)(reload()) : Effect.void,
-      ),
-    ),
-    Effect.catchCause((cause) =>
-      Effect.logWarning("Reloading workflow definitions failed", Cause.pretty(cause)),
-    ),
-    Effect.forever,
-    Effect.forkIn(outer),
-  );
+  yield* rescan.pipe(Effect.delay(RESCAN_INTERVAL), Effect.forever, Effect.forkIn(outer));
 
   const current = Effect.suspend(() => Deferred.await(ready));
   // A watcher outlives the engine it began on: each reload hands it the next one's stream.
