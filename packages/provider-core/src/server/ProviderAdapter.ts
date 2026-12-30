@@ -67,6 +67,8 @@ export const ProviderAdapterRuntimeWorkspace = Schema.Struct({
   ),
   /** Folder paths outside `cwd`. Adapters grant them as writable roots where the provider can. */
   extraRoots: Schema.Array(Schema.String),
+  /** Shared linked-worktree VCS dirs outside `cwd`, mounted only where the sandbox hides them. */
+  vcsRoots: Schema.optional(Schema.Array(Schema.String)),
 });
 export type ProviderAdapterRuntimeWorkspace = typeof ProviderAdapterRuntimeWorkspace.Type;
 
