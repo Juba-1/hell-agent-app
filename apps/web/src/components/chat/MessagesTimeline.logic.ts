@@ -1210,6 +1210,7 @@ function timelineEntryToTurnFoldReplyEntry(entry: TimelineEntry): TurnFoldReplyE
       hasAttachments: (entry.message.attachments?.length ?? 0) > 0,
       phase: assistantItem?.phase,
       delivery: assistantItem?.delivery,
+      retainedBeforeDeferredWork: assistantItem?.retainedBeforeDeferredWork === true,
     };
   }
   if (entry.kind === "work") {
