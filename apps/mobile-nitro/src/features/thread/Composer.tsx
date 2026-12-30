@@ -120,6 +120,7 @@ import {
   useAttachmentUploadStatuses,
   useDraftAttachments,
   useDraftImportsPending,
+  useDraftPickPending,
 } from "../../state/composerAttachments.ts";
 import { discardAttachmentFiles } from "../../state/attachmentCache.ts";
 import {
@@ -947,6 +948,7 @@ export const Composer = memo(function Composer(props: {
   const attachments = useDraftAttachments(draftKey);
   const [loadingPaste, setLoadingPaste] = useState(false);
   const loadingPasteRef = useRef(false);
+  const pickPending = useDraftPickPending(draftKey);
   const importsPending = useDraftImportsPending(draftKey) || loadingPaste;
   // A keyboard submit can arrive before React sees an import start or the new attachments.
   const attachmentsCurrent = () =>
@@ -1690,7 +1692,7 @@ export const Composer = memo(function Composer(props: {
   }, [offeredPromptSuggestion, suggestionHint, textSize.inlineWidth]);
   const showAttachmentStrip =
     keptAttachments.length > 0 ||
-    (expanded && attachments.length > 0) ||
+    (expanded && (attachments.length > 0 || pickPending)) ||
     attachments.some((attachment) => voiceMessageDuration(attachment) !== null);
   const editorHeight = Math.min(
     MAX_INPUT_HEIGHT,
@@ -1945,7 +1947,7 @@ export const Composer = memo(function Composer(props: {
     }),
     [minHeight, rowPadding, rowPaddingVertical],
   );
-  const hasCompactAttachments = attachments.length > 0 || compactControl !== null;
+  const hasCompactAttachments = attachments.length > 0 || pickPending || compactControl !== null;
   const textLayout = useMemo(
     () => ({
       flex: 1,
@@ -2105,6 +2107,7 @@ export const Composer = memo(function Composer(props: {
               environmentId={environmentId}
               attachments={attachments}
               queued={keptAttachments}
+              pending={pickPending}
               enabled={editable}
               onRemove={(id) => removeDraftAttachment(draftKey, environmentId, id)}
               onRemoveQueued={(id) => {
@@ -2233,9 +2236,10 @@ export const Composer = memo(function Composer(props: {
             </View>
             {expanded ? null : (
               <>
-                {attachments.length > 0 && !showAttachmentStrip ? (
+                {(attachments.length > 0 || pickPending) && !showAttachmentStrip ? (
                   <CompactAttachments
                     attachments={attachments}
+                    pending={pickPending}
                     environmentId={environmentId}
                     limit={splitExpanded ? 3 : 1}
                     {...(editable
