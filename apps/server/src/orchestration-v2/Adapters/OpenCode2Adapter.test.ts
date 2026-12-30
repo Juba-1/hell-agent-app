@@ -27,6 +27,7 @@ import type {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_RETRY_BUDGET_MS } from "@t3tools/provider-core/server/failure";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -83,7 +84,10 @@ const bigPickle: ModelSelection = { instanceId, model: "opencode/big-pickle" };
 const defaultModel = { id: "big-pickle", providerID: "opencode", variant: "default" };
 const testLayer = AdapterHarness.testLayer();
 
-const policy = (runtimeMode: "full-access" | "approval-required" = "full-access", cwd = WORK) => ({
+const policy = (
+  runtimeMode: "full-access" | "auto-accept-edits" | "approval-required" = "full-access",
+  cwd = WORK,
+) => ({
   runtimeMode,
   interactionMode: "default" as const,
   cwd,
@@ -138,6 +142,14 @@ const externalMcpRules = [
   rule("t3-code-c26f2f1fb6fbbcc2_*", "*", "allow"),
   rule("t3u-*", "*", "deny"),
 ];
+const restrictedExternalMcpRules = [
+  rule("t3-code-*", "*", "deny"),
+  rule("t3-code-c26f2f1fb6fbbcc2_*", "*", "ask"),
+  ...McpProviderSession.T3_MCP_BELOW_FULL_ACCESS_WITH_SERVER_REFUSED_TOOLS.map((tool) =>
+    rule(`t3-code-c26f2f1fb6fbbcc2_${tool}`, "*", "allow"),
+  ),
+  rule("t3u-*", "*", "deny"),
+];
 const automationRules = [
   rule("automation_create", "*", "deny"),
   rule("automation_update", "*", "deny"),
@@ -148,6 +160,7 @@ const automationRules = [
 // Only a server T3 started lacks the desktop window OpenCode's browser tools need.
 const browserRule = rule("browser", "*", "deny");
 const mcpRules = [...externalMcpRules, browserRule, ...automationRules];
+const restrictedMcpRules = [...restrictedExternalMcpRules, browserRule, ...automationRules];
 const externalT3Rules = [rule("*", "*", "allow"), ...externalMcpRules];
 const t3Rules = [rule("*", "*", "allow"), ...mcpRules];
 const buildPaths = [
@@ -158,7 +171,7 @@ const supervisedRules = [
   rule("edit", "*", "ask"),
   rule("external_directory", "*", "ask"),
   ...buildPaths,
-  ...mcpRules,
+  ...restrictedMcpRules,
 ];
 const sessionInfo = (ov: Record<string, unknown> = {}) => ({
   id: SESSION,
@@ -845,7 +858,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         rule("*", "*", "allow"),
         rule("edit", "*", "deny"),
         ...planPaths,
-        ...mcpRules,
+        ...restrictedMcpRules,
       ];
       const planAgents = {
         ...agentList,
@@ -1754,7 +1767,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ...req("session.update", { sessionID: SESSION, permissions: supervisedRules }),
         ...req("session.update", {
           sessionID: CHILD,
-          permissions: [...supervisedRules.slice(0, 3), ...mcpRules],
+          permissions: [...supervisedRules.slice(0, 3), ...restrictedMcpRules],
         }),
         ...promptSeq(),
         execOk(),
@@ -2459,6 +2472,56 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       });
       assert.equal(created.currentProviderThread().nativeThreadRef?.nativeId, SESSION);
     }),
+  );
+
+  it.effect(
+    "asks for external T3 MCP tools below Full access and honors session grants after ask rules",
+    () =>
+      Effect.gen(function* () {
+        const externalToolAction = "t3-code-c26f2f1fb6fbbcc2_pull_request_merge";
+        const externalAsk = {
+          id: "per_t3_external_1",
+          sessionID: SESSION,
+          action: externalToolAction,
+          resources: ["*"],
+          save: ["*"],
+          metadata: {},
+        };
+        const autoAcceptRules = [
+          rule("shell", "*", "ask"),
+          rule("edit", "*", "allow"),
+          rule("external_directory", "*", "ask"),
+          ...buildPaths,
+          ...restrictedMcpRules,
+        ];
+        const grantedExternalRules = [
+          rule("shell", "*", "ask"),
+          rule("edit", "*", "allow"),
+          rule("external_directory", "*", "ask"),
+          ...buildPaths,
+          ...restrictedExternalMcpRules.slice(0, -1),
+          rule(externalToolAction, "*", "allow"),
+          rule("t3u-*", "*", "deny"),
+          browserRule,
+          ...automationRules,
+        ];
+        const { thread } = yield* openResumed([
+          ...req("agent.list", "<any>", agentList),
+          ...req("session.update", { sessionID: SESSION, permissions: autoAcceptRules }),
+          ...promptSeq(),
+          ev("permission.asked", externalAsk),
+          ...req("session.update", { sessionID: SESSION, permissions: grantedExternalRules }),
+          ...permReply(externalAsk.id),
+          execOk(),
+        ]);
+        const turn = yield* thread.startTurn("merge the PR", {
+          runtimePolicy: policy("auto-accept-edits"),
+        });
+        const request = yield* turn.awaitRequest();
+        assert.equal(request.nativeRequestRef?.nativeId, externalAsk.id);
+        yield* turn.respond({ requestId: request.id, decision: "acceptForSession" });
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      }),
   );
 
   it.effect.each(["unread", "delivered", "cancelled"] as const)(
