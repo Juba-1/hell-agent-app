@@ -134,14 +134,6 @@ const promptLinkSourceControl: PromptLinkSourceControl = {
 const sshRemoteOf = (identity: RepositoryIdentity): boolean =>
   isSshRemoteUrl((identity.origin ?? identity.locator).remoteUrl ?? "");
 
-/** The web server the checkout's own remote names, which only an HTTP(S) remote does. */
-function remoteAuthorityOf(identity: RepositoryIdentity): string | null {
-  const url = parseUrl((identity.origin ?? identity.locator).remoteUrl ?? "");
-  return url !== null && (url.protocol === "https:" || url.protocol === "http:")
-    ? url.host.toLowerCase()
-    : null;
-}
-
 /**
  * The checkout's own repository on a server that serves its pages and HTTPS clones below a path
  * (`/git/owner/name`). An SSH remote leaves that path out, and so does the repository key; only
@@ -182,7 +174,10 @@ export function promptLinkRepositoryOf(
     if (repository?.path === mounted.path) return repository;
   }
   const key = sourceControlClients.canonicalRepositoryKey(repositoryGroupingKeyOf(identity));
-  return promptLinkSourceControl.repository(`https://${key}`);
+  const port = promptLinkWebPort(identity);
+  return promptLinkSourceControl.repository(
+    `https://${port ? key.replace("/", `:${port}/`) : key}`,
+  );
 }
 
 export function parseNewThreadLink(
@@ -202,6 +197,23 @@ const PROMPT_LINK_REPOSITORY_MIRRORS: Readonly<Record<string, ReadonlyArray<stri
 const repositoryKey = (key: string) =>
   sourceControlClients.canonicalRepositoryKey(key.toLowerCase());
 
+// Links upgrade to https, which drops an explicit 443, so it reads as the default port.
+function webPortOf(address: string | undefined): string | null {
+  const url = parseUrl(address ?? "");
+  if (url?.protocol !== "https:" && url?.protocol !== "http:") return null;
+  return url.port === "443" ? "" : url.port;
+}
+
+/**
+ * The port of the checkout's web address, which repository keys omit: empty for the default one,
+ * null when only an SSH remote is known, as its port says nothing about the web server's.
+ */
+export function promptLinkWebPort(identity: RepositoryIdentity): string | null {
+  return webPortOf(
+    identity.origin ? identity.origin.remoteUrl : (identity.webUrl ?? identity.locator.remoteUrl),
+  );
+}
+
 /**
  * The repository's projects in the order given. Callers pass projects most recently active
  * first and open the first, so the user lands where they last worked.
@@ -214,24 +226,30 @@ export function findPromptLinkProjects<
 >(projects: ReadonlyArray<P>, repository: PromptLinkRepository): P[] {
   const hosts = [repository.host, ...(PROMPT_LINK_REPOSITORY_MIRRORS[repository.host] ?? [])];
   const keys = new Set(hosts.map((host) => repositoryKey(`${host}/${repository.path}`)));
-  const linked = parseUrl(repository.url);
-  const authority = linked?.host.toLowerCase();
-  const exact = projects.filter(({ archivedAt, repositoryIdentity: identity }) => {
-    if (archivedAt != null || identity == null) return false;
+  const linkPort = webPortOf(repository.url);
+  const authority = parseUrl(repository.url)?.host.toLowerCase();
+  const matches: P[] = [];
+  const onLinkPort: P[] = [];
+  for (const project of projects) {
+    const identity = project.repositoryIdentity;
+    if (project.archivedAt != null || identity == null) continue;
     if (keys.has(repositoryKey(repositoryGroupingKeyOf(identity)))) {
-      // Keys carry no port. A link that names one is to that server only, so a checkout whose
-      // remote names another is not it; a link without one may come from a key.
-      const remote = linked?.port ? remoteAuthorityOf(identity) : null;
-      return remote === null || remote === authority;
+      matches.push(project);
+      const port = promptLinkWebPort(identity);
+      if (port === null || port === linkPort) onLinkPort.push(project);
+      continue;
     }
     const mounted = mountedRepositoryOf(identity);
-    // A known web address names its port, and another port is another server.
-    return (
+    if (
       mounted !== null &&
       mounted.authority === authority &&
       keys.has(repositoryKey(`${mounted.host}/${mounted.path}`))
-    );
-  });
+    ) {
+      onLinkPort.push(project);
+    }
+  }
+  // Links copied from an SSH checkout or by an older client may omit the port.
+  const exact = onLinkPort.length === 0 && linkPort === "" ? matches : onLinkPort;
   // Only a login on the checkout's machine tells a Forgejo server's path, so without one an SSH
   // checkout stands for its repository below any path. Elsewhere a longer path is another
   // repository, as in a GitLab subgroup.
