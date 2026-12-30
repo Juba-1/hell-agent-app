@@ -146,7 +146,7 @@ import { useStartTriage } from "../hooks/useStartTriage";
 import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 import { useNewProject } from "../hooks/useNewProject";
 import { useSetEnvironmentPinned } from "../hooks/useEnvironmentPin";
-import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
+import { keepOrder, useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { reportProjectFailure, useProjectPin } from "../hooks/useProjectGroupUpdate";
 import {
   readEnvironmentProviders,
@@ -300,7 +300,10 @@ import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
 import { useComposerHandleContext } from "../composerHandleContext";
-import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
+import {
+  pickableProjectGroups,
+  projectShortcutOrder,
+} from "@t3tools/client-runtime/state/project-grouping";
 import { projectHasReadyProvider } from "@t3tools/client-runtime/state/new-thread-project";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
@@ -740,8 +743,9 @@ function OpenCommandPaletteDialog(props: {
       connection.phase === "connected" ? [environmentId] : [],
     ),
   );
+  const pickerGroups = pickableProjectGroups(projectGroups);
   const projectPickerEntries = buildSidebarProjectPickerEntries({
-    groups: pickableProjectGroups(projectGroups),
+    groups: pickerGroups,
     preferredProjectRef: contextualProjectRef,
     hasReadyProvider: ({ environmentId, id }) => {
       const providers = providersByEnvironment.get(environmentId);
@@ -1106,10 +1110,26 @@ function OpenCommandPaletteDialog(props: {
     rowOrderKey("new-thread-in"),
     true,
   );
-  // Root search suggestions copy these numbers; the picker renumbers its shown rows below.
+  // The current project leads the rows, but its place must not shift the pinned projects' numbers.
+  // Set once per opening, so a pin cannot move a number to another row.
+  const [openingJumpOrder, setOpeningJumpOrder] = useState<ReadonlyArray<string> | null>(null);
+  if (openingJumpOrder === null && pickerGroups.length > 0) {
+    setOpeningJumpOrder(
+      projectShortcutOrder(
+        pickerGroups,
+        projectPickerEntries.map(({ group }) => group),
+      ),
+    );
+  }
+  const openingProjectItems = openingOrderThreadItems.filter(
+    (item) => item.value !== NEW_THREAD_NO_PROJECT_VALUE,
+  );
+  // Root search suggestions copy these numbers; a filtered picker renumbers its shown rows below.
   const projectJumpItems = new Map(
     enumerateCommandPaletteItems(
-      openingOrderThreadItems.filter((item) => item.value !== NEW_THREAD_NO_PROJECT_VALUE),
+      openingJumpOrder?.length
+        ? keepOrder(openingProjectItems, openingJumpOrder, rowOrderKey("new-thread-in"))
+        : openingProjectItems,
     ).map((item) => [item.value, item] as const),
   );
   const projectThreadItems = openingOrderThreadItems.map(
@@ -2239,9 +2259,9 @@ function OpenCommandPaletteDialog(props: {
     },
     messages,
   );
-  // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
+  // Jump shortcuts number the project rows a search leaves from 1, as shown.
   const filteredGroups = searchedGroups.map((group) => {
-    if (group.value !== NEW_THREAD_IN_GROUP) return group;
+    if (group.value !== NEW_THREAD_IN_GROUP || deferredQuery.trim() === "") return group;
     const jumpItems = new Map(
       enumerateCommandPaletteItems(
         group.items.filter(
