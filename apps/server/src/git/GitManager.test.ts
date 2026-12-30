@@ -5634,6 +5634,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
 
   it.effect.each([
     { localBranch: "ahead", expectedHead: "local", isOnPullRequestHead: false },
+    { localBranch: "renamed", expectedHead: "local", isOnPullRequestHead: false },
+    { localBranch: "fork", expectedHead: "pull request", isOnPullRequestHead: true },
     { localBranch: "behind", expectedHead: "pull request", isOnPullRequestHead: true },
     { localBranch: "rewritten", expectedHead: "pull request", isOnPullRequestHead: true },
     { localBranch: "rewritten-fetched", expectedHead: "pull request", isOnPullRequestHead: true },
@@ -5658,7 +5660,27 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         yield* runGit(repoDir, ["add", "existing.txt"]);
         yield* runGit(repoDir, ["commit", "-m", "Pushed PR commit"]);
         yield* runGit(repoDir, ["push", "-u", "origin", "feature/pr-existing"]);
-        if (localBranch === "ahead") {
+        if (localBranch === "fork") {
+          yield* runGit(repoDir, ["remote", "rename", "origin", "upstream"]);
+          const fork = yield* createBareRemote();
+          yield* runGit(repoDir, ["remote", "add", "origin", fork]);
+          yield* configureVisibleRemoteUrlWithLocalRewrite(
+            repoDir,
+            "origin",
+            "https://github.com/contributor/codething-mvp.git",
+            fork,
+          );
+          yield* runGit(repoDir, ["push", "-u", "origin", "feature/pr-existing"]);
+        }
+        if (localBranch === "renamed") {
+          yield* configureVisibleRemoteUrlWithLocalRewrite(
+            repoDir,
+            "origin",
+            "https://github.com/previous/codething-mvp.git",
+            remoteDir,
+          );
+        }
+        if (localBranch === "ahead" || localBranch === "fork" || localBranch === "renamed") {
           NodeFS.writeFileSync(NodePath.join(repoDir, "mine.txt"), "mine\n");
           yield* runGit(repoDir, ["add", "mine.txt"]);
           yield* runGit(repoDir, ["commit", "-m", "My unpublished commit"]);
@@ -5694,13 +5716,32 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         ])).stdout.trim();
         const pullHead = (yield* runGit(repoDir, [
           "ls-remote",
-          "origin",
+          localBranch === "fork" ? "upstream" : "origin",
           "refs/heads/feature/pr-existing",
         ])).stdout.split("\t")[0];
         yield* runGit(repoDir, ["checkout", "main"]);
 
         if (localBranch === "wrong-ref") {
           yield* runGit(repoDir, ["push", "origin", "main:refs/pull/88/head"]);
+        }
+        if (localBranch === "fork") {
+          const occupied = "t3code/pr-88/feature/pr-existing";
+          yield* runGit(repoDir, [
+            "worktree",
+            "add",
+            "-b",
+            occupied,
+            yield* makeTempDir("other-pr-"),
+            "main",
+          ]);
+          yield* runGit(repoDir, [
+            "config",
+            `branch.${occupied}.t3-pull-request`,
+            "https://github.com/contributor/codething-mvp/pull/88",
+          ]);
+          yield* runGit(repoDir, ["push", "origin", "main:refs/pull/88/head"]);
+          yield* runGit(repoDir, ["push", "upstream", `${pullHead}:refs/pull/88/head`]);
+          yield* runGit(repoDir, ["push", "upstream", "--delete", "feature/pr-existing"]);
         }
         const gate = {
           matches: (args: ReadonlyArray<string>) =>
@@ -5724,13 +5765,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
                   ? settledHead
                   : localBranch.endsWith("-head")
                     ? localHead
-                    : pullHead,
+                    : localBranch === "fork"
+                      ? pullHead?.slice(0, 12)
+                      : pullHead,
               isCrossRepository: false,
               headRepositoryNameWithOwner: "pingdotgg/codething-mvp",
               headRepositoryOwnerLogin: "pingdotgg",
             },
             repositoryCloneUrls: {
               "pingdotgg/codething-mvp": { url: remoteDir, sshUrl: remoteDir },
+              "previous/codething-mvp": {
+                url: "https://github.com/pingdotgg/codething-mvp",
+                sshUrl: "git@github.com:pingdotgg/codething-mvp.git",
+              },
             },
           },
         });
@@ -5741,6 +5788,12 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           mode: "worktree",
         });
         const unmountedPath = NodePath.join(yield* makeTempDir("t3code-git-manager-"), "unmounted");
+        if (localBranch === "fork") {
+          yield* runGit(repoDir, ["push", "upstream", "feature/pr-existing:refs/pull/88/head"]);
+          yield* Effect.flip(prepare);
+          expect((yield* runGit(repoDir, ["branch", "--list", "t3code-pr-88-*"])).stdout).toBe("");
+          yield* runGit(repoDir, ["push", "upstream", `+${pullHead}:refs/pull/88/head`]);
+        }
         if (localBranch === "deleted-worktree") {
           const deleted = yield* prepare;
           NodeFS.rmSync(deleted.worktreePath as string, { recursive: true });
@@ -5758,13 +5811,28 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         const result = yield* Fiber.join(preparing);
 
         const head = expectedHead === "local" ? localHead : pullHead;
+        if (localBranch === "fork") {
+          expect(
+            (yield* runGit(repoDir, [
+              "rev-parse",
+              "--abbrev-ref",
+              "feature/pr-existing@{upstream}",
+            ])).stdout.trim(),
+          ).toBe("origin/feature/pr-existing");
+          yield* runGit(repoDir, ["branch", "-m", "t3code/pr-88/feature/pr-existing", "other-pr"]);
+          expect((yield* prepare).worktreePath).toBe(result.worktreePath);
+        }
         expect((yield* runGit(repoDir, ["rev-parse", "feature/pr-existing"])).stdout.trim()).toBe(
-          head,
+          localBranch === "fork" ? localHead : head,
         );
         expect(
           (yield* runGit(result.worktreePath as string, ["rev-parse", "HEAD"])).stdout.trim(),
         ).toBe(head);
-        expect(result).toMatchObject({ branch: "feature/pr-existing", isOnPullRequestHead });
+        expect(result).toMatchObject({
+          branch:
+            localBranch === "fork" ? "t3code-pr-88-feature-pr-existing" : "feature/pr-existing",
+          isOnPullRequestHead,
+        });
         if (localBranch === "deleted-worktree") {
           NodeFS.renameSync(`${unmountedPath}-away`, unmountedPath);
           expect((yield* runGit(unmountedPath, ["branch", "--show-current"])).stdout.trim()).toBe(
