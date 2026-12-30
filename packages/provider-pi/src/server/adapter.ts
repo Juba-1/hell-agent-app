@@ -327,6 +327,9 @@ interface ActivePiTurn {
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly toolArgs: Map<string, unknown>;
   readonly toolStartedAt: Map<string, DateTime.Utc>;
+  // Scoped item ids of this turn's tool calls and the parent each nested call captured.
+  readonly toolItemIds: Map<string, string>;
+  readonly toolParentItemIds: Map<string, string>;
   readonly streamedToolCalls: Map<string, string>;
   readonly streamToolBlocks: Map<
     number,
@@ -646,6 +649,9 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
       // In-flight tool calls by toolCallId so updates/completions after their turn settles still
       // land on the originating turn item (e.g. backgrounded nested calls via ctx.executeTool).
       const openTools = new Map<string, ActivePiTurn>();
+      // Latest scoped item id of each tool call in the session: backgrounded scripts make more
+      // nested calls after their parent ended, possibly in a later turn.
+      const scriptItemIds = new Map<string, string>();
       // Subagents a `subagent` call showed as running, by call and task key, until they finish.
       const openSubagentTasks = new Map<string, Map<string, OpenPiSubagentTask>>();
       const hasOutlivedOpenTools = (providerThreadId?: OrchestrationV2ProviderThread["id"]) => {
@@ -1204,12 +1210,18 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           });
         });
 
+      // Models number tool calls per conversation (Kimi's `functions.bash:0`), so the same call id
+      // recurs in other threads and turns. Item ids are global: an unscoped one takes over that row.
+      const toolItemId = (turn: ActivePiTurn, toolCallId: string) =>
+        `${turn.turnInput.attemptId}:${toolCallId}`;
+
       const baseItemFields = (
         turn: ActivePiTurn,
         nativeItemId: string,
         startedAt: DateTime.Utc,
         updatedAt: DateTime.Utc,
         parentNativeItemId?: string,
+        nativeId = nativeItemId,
       ) => ({
         id: idAllocator.derive.turnItemFromProviderItem({
           driver: PI_PROVIDER,
@@ -1223,7 +1235,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         }),
         providerThreadId: turn.turnInput.providerThread.id,
         providerTurnId: turn.providerTurn.id,
-        nativeItemRef: providerRef(nativeItemId),
+        nativeItemRef: providerRef(nativeId),
         parentItemId:
           parentNativeItemId === undefined
             ? null
@@ -1244,6 +1256,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         startedAt: DateTime.Utc,
         completedAt: DateTime.Utc | null,
         parentNativeItemId?: string,
+        nativeId = nativeItemId,
       ) =>
         emit({
           type: "node.updated",
@@ -1268,7 +1281,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             countsForRun: false,
             providerThreadId: turn.turnInput.providerThread.id,
             providerTurnId: turn.providerTurn.id,
-            nativeItemRef: providerRef(nativeItemId),
+            nativeItemRef: providerRef(nativeId),
             runtimeRequestId: null,
             checkpointScopeId: null,
             startedAt,
@@ -1501,7 +1514,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             threadId: turn.turnInput.threadId,
             itemId: idAllocator.derive.turnItemFromProviderItem({
               driver: PI_PROVIDER,
-              nativeItemId: toolCallId,
+              nativeItemId: toolItemId(turn, toolCallId),
             }),
             chunk,
           });
@@ -1548,15 +1561,32 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               : "failed"
             : "completed"
           : "running";
-        const base = baseItemFields(turn, toolCallId, startedAt, emittedAt, parentToolCallId);
+        const itemId = toolItemId(turn, toolCallId);
+        let parentItemId: string | undefined;
+        if (parentToolCallId !== undefined) {
+          parentItemId = turn.toolParentItemIds.get(toolCallId);
+          if (parentItemId === undefined) {
+            const parentTurn = openTools.get(parentToolCallId);
+            parentItemId =
+              turn.toolItemIds.get(parentToolCallId) ??
+              parentTurn?.toolItemIds.get(parentToolCallId) ??
+              scriptItemIds.get(parentToolCallId) ??
+              toolItemId(parentTurn ?? turn, parentToolCallId);
+            turn.toolParentItemIds.set(toolCallId, parentItemId);
+          }
+        }
+        turn.toolItemIds.set(toolCallId, itemId);
+        scriptItemIds.set(toolCallId, itemId);
+        const base = baseItemFields(turn, itemId, startedAt, emittedAt, parentItemId, toolCallId);
         yield* emitItemNode(
           turn,
-          toolCallId,
+          itemId,
           "tool_call",
           status,
           startedAt,
           completed ? emittedAt : null,
-          parentToolCallId,
+          parentItemId,
+          toolCallId,
         );
         const shared = {
           ...base,
@@ -1747,12 +1777,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         const emittedAt = yield* DateTime.now;
         const parentNodeId = idAllocator.derive.nodeFromProviderItem({
           driver: PI_PROVIDER,
-          nativeItemId: toolCallId,
+          nativeItemId: toolItemId(turn, toolCallId),
         });
         const nativeTaskId = `${toolCallId}:subagent:${taskKey}`;
+        const taskItemId = toolItemId(turn, nativeTaskId);
         const subagentId = idAllocator.derive.nodeFromProviderItem({
           driver: PI_PROVIDER,
-          nativeItemId: nativeTaskId,
+          nativeItemId: taskItemId,
         });
         const startedAt = turn.toolStartedAt.get(nativeTaskId) ?? emittedAt;
         turn.toolStartedAt.set(nativeTaskId, startedAt);
@@ -1789,7 +1820,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           type: "turn_item.updated",
           driver: PI_PROVIDER,
           turnItem: {
-            ...baseItemFields(turn, nativeTaskId, startedAt, emittedAt),
+            ...baseItemFields(turn, taskItemId, startedAt, emittedAt, undefined, nativeTaskId),
             status: task.status,
             title: task.agent,
             completedAt: finished ? emittedAt : null,
@@ -4451,6 +4482,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
               streamItems: new Map(),
               toolArgs: new Map(),
               toolStartedAt: new Map(),
+              toolItemIds: new Map(),
+              toolParentItemIds: new Map(),
               streamedToolCalls: new Map(),
               streamToolBlocks: new Map(),
               commandOutputBytes: new Map(),
