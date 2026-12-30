@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   shareFromSource: vi.fn(),
   available: vi.fn(),
   open: vi.fn(),
+  fetch: vi.fn<() => Promise<Response>>(),
+  getSize: vi.fn<() => Promise<{ width: number; height: number }>>(),
+  loadImage: vi.fn<() => Promise<{ release: () => void }>>(),
   uuid: vi.fn(),
 }));
 
@@ -61,8 +64,13 @@ vi.mock("expo-file-system", () => {
   return { Directory, File, Paths: { cache: "file:///cache" } };
 });
 
+vi.mock("expo-image", () => ({ Image: { loadAsync: mocks.loadImage } }));
+vi.mock("expo/fetch", () => ({ fetch: mocks.fetch }));
 vi.mock("expo", () => ({ requireNativeModule: () => ({ openFile: mocks.open }) }));
-vi.mock("react-native", () => ({ Platform: { OS: "android" } }));
+vi.mock("react-native", () => ({
+  Image: { getSize: mocks.getSize },
+  Platform: { OS: "android" },
+}));
 
 vi.mock("expo-sharing", () => ({
   isAvailableAsync: mocks.available,
@@ -73,6 +81,7 @@ vi.mock("./uuid", () => ({ uuidv4: mocks.uuid }));
 vi.mock("./shareFileFromSource", () => ({ shareFileFromSource: mocks.shareFromSource }));
 
 import {
+  servesWebPage,
   downloadAndShareAttachment,
   downloadAttachmentForPreview,
   shareLocalAttachment,
@@ -177,4 +186,31 @@ describe("attachment preview files", () => {
     expect(mocks.download).not.toHaveBeenCalled();
     expect(mocks.deleted).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  ["a forge's file page", "<!DOCTYPE html>", "text/html; charset=utf-8", 200, "neither", true],
+  ["a page without a doctype", "<head><title>", "text/html", 200, "neither", true],
+  ["a host that refuses the app", "Forbidden", "text/plain", 403, "neither", true],
+  ["an image", "\u0089PNG", "image/png", 200, "neither", false],
+  ["an image labelled as a page", "\u0089PNG", "text/html", 200, "neither", false],
+  ["an image React Native cached", "<Error/>", "text/plain", 403, "react-native", false],
+  ["an image expo-image cached", "<!DOCTYPE html>", "text/html", 200, "expo-image", false],
+])("tells a web page from the image its link names: %s", async (...args) => {
+  const [, body, type, status, loader, page] = args;
+  const failure = new Error("Could not decode the image");
+  const release = vi.fn();
+  if (loader === "react-native") mocks.getSize.mockResolvedValue({ width: 1, height: 1 });
+  else mocks.getSize.mockRejectedValue(failure);
+  if (loader === "expo-image") mocks.loadImage.mockResolvedValue({ release });
+  else mocks.loadImage.mockRejectedValue(failure);
+  mocks.fetch.mockResolvedValue(
+    new Response(
+      Uint8Array.from(body, (char) => char.charCodeAt(0)),
+      { status, headers: { "content-type": type } },
+    ),
+  );
+  const signal = new AbortController().signal;
+  expect(await servesWebPage("https://example.test/a.png", signal)).toBe(page);
+  expect(release).toHaveBeenCalledTimes(loader === "expo-image" ? 1 : 0);
 });

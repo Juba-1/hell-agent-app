@@ -6,7 +6,8 @@ import { AuthFilesystemReadScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type { downloadAttachmentForPreview } from "../../lib/attachmentDownload";
-import type { downloadAndShareAttachment } from "../../lib/attachmentDownload";
+import type { downloadAndShareAttachment, servesWebPage } from "../../lib/attachmentDownload";
+import type { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import type { useMediaActions } from "../../state/mediaActions";
 
 const harness = vi.hoisted(() => ({
@@ -15,6 +16,8 @@ const harness = vi.hoisted(() => ({
   alert: vi.fn(),
   share: vi.fn<typeof downloadAndShareAttachment>(),
   download: vi.fn<typeof downloadAttachmentForPreview>(),
+  servesWebPage: vi.fn<typeof servesWebPage>(),
+  openExternalUrl: vi.fn<typeof tryOpenExternalUrl>(),
   previews: [] as unknown[],
   mounts: 0,
   presentationFinished: false,
@@ -30,6 +33,7 @@ vi.mock("../../lib/attachmentDownload", () => ({
   downloadAndShareAttachment: harness.share,
   downloadAttachmentForPreview: harness.download,
   nativeViewerErrorMessage: () => "",
+  servesWebPage: harness.servesWebPage,
   shareLocalAttachment: vi.fn(),
 }));
 vi.mock("../../lib/previewPresentation", () => ({ usePreviewPresentation: () => {} }));
@@ -48,7 +52,7 @@ vi.mock("./ControlPill", () => ({
     <button onClick={onPress}>{label}</button>
   ),
 }));
-vi.mock("../../lib/openExternalUrl", () => ({ tryOpenExternalUrl: vi.fn() }));
+vi.mock("../../lib/openExternalUrl", () => ({ tryOpenExternalUrl: harness.openExternalUrl }));
 vi.mock("react-native-pdf-jsi", () => ({
   default: () => <p>Project manual</p>,
 }));
@@ -256,6 +260,38 @@ it("closes the preview when the selected image cannot be resolved", async () => 
 
   expect(preview.onRequestClose).toHaveBeenCalledOnce();
   expect(harness.alert).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])(
+  "leaves an image link for the browser only when it serves a page: %s",
+  async (page) => {
+    const uri = "https://github.com/o/r/blob/main/shot.png";
+    harness.servesWebPage.mockResolvedValue(page);
+    harness.openExternalUrl.mockReset().mockResolvedValue(true);
+    await using preview = await openGallery({ kind: "image", uri, webLink: true }, [], false);
+
+    expect(harness.previews.at(-1)).toMatchObject({ images: [{ uri }] });
+    expect(harness.openExternalUrl.mock.calls.map(([url]) => url)).toEqual(page ? [uri] : []);
+    expect(preview.onRequestClose).toHaveBeenCalledTimes(page ? 1 : 0);
+  },
+);
+
+it("keeps a gallery open when the image link it opened from serves a page", async () => {
+  const selected = {
+    kind: "image",
+    uri: "https://github.com/o/r/blob/main/shot.png",
+    webLink: true,
+  } as const;
+  harness.servesWebPage.mockResolvedValue(true);
+  harness.openExternalUrl.mockReset().mockResolvedValue(true);
+  await using preview = await openGallery(
+    selected,
+    [selected, { kind: "image", uri: "https://example.com/other.png" }],
+    false,
+  );
+
+  expect(harness.openExternalUrl).not.toHaveBeenCalled();
+  expect(preview.onRequestClose).not.toHaveBeenCalled();
 });
 
 it("loads a workspace PDF when retried after reconnecting through a new address", async () => {
