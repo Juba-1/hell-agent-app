@@ -1,6 +1,7 @@
 import { ActiveNewTaskContext, ActiveNewTaskEnvironmentContext } from "../../state/active-new-task";
 import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { roomLaunchError } from "@t3tools/client-runtime/state/team-roster";
 import { mSource, msg, useMessages } from "gt-react-native";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { normalizeSelectionOptions, trimMessageText } from "@t3tools/shared/model";
@@ -187,6 +188,10 @@ type NewTaskFlowContextValue = {
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly isScratchDraft: boolean;
   readonly modelOptions: ReadonlyArray<ModelOption>;
+  readonly room: import("@t3tools/client-runtime/state/team-roster").RoomSettings | undefined;
+  readonly setRoom: (
+    room: import("@t3tools/client-runtime/state/team-roster").RoomSettings | undefined,
+  ) => void;
   readonly selectedModel: ModelSelection | null;
   readonly selectedModelOption: ModelOption | null;
   readonly selectedProviderStatus: ServerProvider | null;
@@ -483,7 +488,10 @@ export function NewTaskFlowProvider(
   );
   const modelOptions = buildModelOptions(
     selectedEnvironmentServerConfig,
-    draftModelSelection ?? projectDefaultModelSelection ?? stickyModelSelection,
+    // A remembered solo fallback must not make a missing peer appear available.
+    selectedProjectDraft.room
+      ? null
+      : (draftModelSelection ?? projectDefaultModelSelection ?? stickyModelSelection),
     undefined,
     selectedProject?.id ?? null,
   );
@@ -494,18 +502,20 @@ export function NewTaskFlowProvider(
     stickySelection: stickyModelSelection,
     modelOptions,
   });
-  const selectedModel = resolveNewThreadModelSelection({
-    defaultSelection: selectedDefaultModel,
-    explicitSelection:
-      draftModelSelection ?? (projectDefaultModelSelection ? null : stickyModelSelection),
-    fallbackSelection: selectedEnvironmentServerConfig?.settings.fallbackModelSelection ?? null,
-    providers: selectedEnvironmentServerConfig?.providers ?? [],
-    ...(selectedEnvironmentServerConfig
-      ? { settings: selectedEnvironmentServerConfig.settings }
-      : {}),
-    projectId: selectedProject?.id ?? null,
-    now: modelSelectionNow,
-  }).selection;
+  const selectedModel =
+    selectedProjectDraft.room?.teamMembers[0] ??
+    resolveNewThreadModelSelection({
+      defaultSelection: selectedDefaultModel,
+      explicitSelection:
+        draftModelSelection ?? (projectDefaultModelSelection ? null : stickyModelSelection),
+      fallbackSelection: selectedEnvironmentServerConfig?.settings.fallbackModelSelection ?? null,
+      providers: selectedEnvironmentServerConfig?.providers ?? [],
+      ...(selectedEnvironmentServerConfig
+        ? { settings: selectedEnvironmentServerConfig.settings }
+        : {}),
+      projectId: selectedProject?.id ?? null,
+      now: modelSelectionNow,
+    }).selection;
   const selectedModelKey = selectedModel
     ? `${selectedModel.instanceId}:${selectedModel.model}`
     : null;
@@ -551,6 +561,13 @@ export function NewTaskFlowProvider(
           instanceId: selectedModel.instanceId,
           model: selectedModel.model,
         };
+    if (selectedProjectDraft.room) {
+      const room = selectedProjectDraft.room;
+      updateComposerDraftSettings(selectedProjectDraftKey, {
+        room: { ...room, teamMembers: [nextSelection, ...room.teamMembers.slice(1)] },
+      });
+      return;
+    }
     rememberModelOptions(nextSelection);
     updateComposerDraftSettings(selectedProjectDraftKey, {
       modelSelection: nextSelection,
@@ -831,12 +848,26 @@ export function NewTaskFlowProvider(
     }
     const draft = getComposerDraftSnapshot(selectedProjectDraftKey);
     const text = trimMessageText(draft.text);
+    if (draft.room && selectedEnvironmentServerConfig) {
+      const error = roomLaunchError(
+        draft.room,
+        selectedEnvironmentServerConfig.environment.capabilities,
+        modelOptions,
+        messages,
+      );
+      if (error) {
+        Dialog.alert(messages(msg("Model unavailable")), error);
+        return null;
+      }
+    }
     const draftModelSelection =
+      draft.room?.teamMembers[0] ??
       resolveSelectableModelSelection(
         selectedEnvironmentServerConfig,
         draft.modelSelection ?? null,
         selectedProject.id,
-      ) ?? selectedModel;
+      ) ??
+      selectedModel;
     if ((text.length === 0 && draft.attachments.length === 0) || !draftModelSelection) {
       return null;
     }
@@ -868,6 +899,7 @@ export function NewTaskFlowProvider(
       ),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       creation: {
+        ...(draft.room ? { room: draft.room } : {}),
         projectId: selectedProject.id,
         projectTitle: selectedProject.title,
         projectCwd: selectedProject.workspaceRoot,
@@ -1015,6 +1047,10 @@ export function NewTaskFlowProvider(
     linkedEnvironments,
     isScratchDraft,
     modelOptions,
+    room: selectedProjectDraft.room,
+    setRoom: (room) => {
+      if (selectedProjectDraftKey) updateComposerDraftSettings(selectedProjectDraftKey, { room });
+    },
     selectedModel,
     selectedModelOption,
     selectedProviderStatus,

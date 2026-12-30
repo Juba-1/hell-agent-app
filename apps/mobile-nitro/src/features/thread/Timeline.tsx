@@ -1,3 +1,4 @@
+import { teamReplyLabel } from "@t3tools/client-runtime/state/team-roster";
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -976,6 +977,8 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   const { message } = props.entry;
   const embedWidth = useTimelineEmbedWidth();
   const views = useState(() => new Map<string, NativeView>())[0];
+  const item = message.projectedItem?.item;
+  const peer = item?.type === "assistant_message" ? item.teamPeer : undefined;
   const itemId = message.projectedItem?.item.id;
   const liveText = useAtomValue(
     message.streaming && itemId !== undefined
@@ -987,9 +990,14 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   const shownText = useMemo(() => blankCodexQuestionFences(text), [text]);
   const attachments = message.attachments ?? [];
   const hasText = text.trim().length > 0;
-  if (!hasText && attachments.length === 0) return null;
+  if (!peer && !hasText && attachments.length === 0) return null;
   return (
     <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>
+      {peer && item ? (
+        <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+          {teamReplyLabel(peer, item.status, m)}
+        </Text>
+      ) : null}
       {hasText ? (
         <AssistantMarkdown
           threadRef={threadRef}
