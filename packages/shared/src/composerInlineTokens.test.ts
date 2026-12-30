@@ -5,6 +5,7 @@ import {
   type CollectComposerInlineTokensOptions,
   composerFileLinksToPlainText,
   composerMathRanges,
+  parseShellCommand,
   restoreTrailingTokenSpace,
 } from "./composerInlineTokens.ts";
 import { markdownMathRanges } from "./markdownMath.ts";
@@ -14,6 +15,34 @@ const collectComposerInlineTokens = (
   text: string,
   options: CollectComposerInlineTokensOptions = {},
 ) => collectWithoutMath(text, { findMath: markdownMathRanges, ...options });
+
+describe("parseShellCommand", () => {
+  it.each([
+    ["!ls -la", "ls -la"],
+    [" ! git status\n", "git status"],
+    ["!git add [a.ts](src/a.ts) ", "git add src/a.ts"],
+    ['!cat "[a.ts](src/a.ts)"', 'cat "src/a.ts"'],
+    [`!cat ${serializeComposerFileLink("my docs/a.md")}`, "cat 'my docs/a.md'"],
+    [`!cat ${serializeComposerFileLink("-n.txt")}`, "cat ./-n.txt"],
+    ["!", ""],
+    ["![logo](a.png)", null],
+  ])("reads %j", (text, command) => {
+    expect(parseShellCommand(text)).toBe(command);
+  });
+
+  it("keeps a file name from running code", () => {
+    const link = serializeComposerFileLink("$(id).md");
+    expect(parseShellCommand(`!cat ${link}`)).toBe("cat '$(id).md'");
+    for (const command of [
+      `!echo "see ${link}"`,
+      `!cat <<EOF\n${link}\nEOF`,
+      `!cat ${serializeComposerFileLink("a';id;'.md")}`,
+      `!echo ok # ${serializeComposerFileLink("a\nid #.md")}`,
+    ]) {
+      expect(parseShellCommand(command)).toBeNull();
+    }
+  });
+});
 
 describe("collectComposerInlineTokens", () => {
   it("collects file links, mentions, and skills with source ranges", () => {
