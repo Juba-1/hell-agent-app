@@ -48,6 +48,7 @@ import { workspaceConnections } from "./threadList.ts";
 import {
   environmentThreadShells,
   releaseSavedModelPick,
+  releaseCreatedRuntimeModePick,
   threadEnvironment,
   undeliveredThreadKeysAtom,
 } from "./threads.ts";
@@ -73,6 +74,7 @@ const QueuedNewChat = Schema.Struct({
   title: Schema.String,
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
+  runtimeModePickId: Schema.optional(Schema.String),
   interactionMode: ProviderInteractionMode,
   projectId: ProjectId,
   projectTitle: Schema.String,
@@ -333,6 +335,7 @@ function pruneDelivered() {
 
 function finish(chat: QueuedNewChat, attachments: DeliveredChat["attachments"] = chat.attachments) {
   releaseSavedModelPick(chat, chat.modelSelection);
+  releaseCreatedRuntimeModePick(chat, chat);
   const { environmentId, threadId, messageId, text, createdAt } = chat;
   appAtomRegistry.set(deliveredChatsAtom, [
     ...appAtomRegistry.get(deliveredChatsAtom),
