@@ -161,6 +161,7 @@ type PreparationInput = Pick<
   | "commandId"
   | "projectId"
   | "workspaceStrategy"
+  | "modelSelection"
   | "initialMessage"
   | "linkOrigin"
   | "projectCheckStartedAt"
@@ -434,6 +435,24 @@ const make = Effect.gen(function* () {
       maxRuntimeMode,
     );
   });
+
+  const preparationMessage = (
+    run: OrchestrationV2ThreadProjection["runs"][number] | undefined,
+    message: OrchestrationV2ThreadProjection["messages"][number] | undefined,
+  ): Pick<PreparationInput, "initialMessage"> =>
+    run === undefined || message === undefined
+      ? {}
+      : {
+          initialMessage: {
+            text: message.text,
+            attachments: message.attachments,
+            ...(message.scheduledTaskId === undefined
+              ? {}
+              : { scheduledTaskId: message.scheduledTaskId }),
+            ...(message.context ? { context: message.context } : {}),
+            ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
+          },
+        };
 
   // Who sent a run's message asked for the run; preparing it again asks for the same run.
   const askedByAgent = (
@@ -803,6 +822,7 @@ const make = Effect.gen(function* () {
             ...(message.context ? { context: message.context } : {}),
             modelSelection,
             projectId: input.projectId,
+            threadModelSelection: input.modelSelection,
             responseTimeout: BRANCH_NAME_TIMEOUT,
           });
         },
@@ -1911,7 +1931,11 @@ const make = Effect.gen(function* () {
                 : retryStrategy;
           // The thread's link decides, as it does when preparation is retried: a request
           // that reuses a thread names none.
-          const { linkOrigin: _requestLinkOrigin, ...preparation } = input;
+          const {
+            linkOrigin: _requestLinkOrigin,
+            initialMessage: requestMessage,
+            ...preparation
+          } = input;
           // The accepted run's message says who asked, as it does when preparation is
           // retried: a request that repeats the launch may name someone else.
           const acceptedRun = current?.runs.find((run) => run.id === runId);
@@ -1923,15 +1947,15 @@ const make = Effect.gen(function* () {
                     messageIds: [acceptedRun.userMessageId],
                   })
                   .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))).messages;
+          const acceptedMessage = acceptedMessages?.find(
+            (message) => message.id === acceptedRun?.userMessageId,
+          );
           const askedBy =
-            current === null || acceptedRun === undefined || acceptedMessages === null
+            current === null || acceptedRun === undefined
               ? input.createdBy === "agent"
-                ? { askedByAgent: { threadId: input.initialMessage?.senderThreadId } }
+                ? { askedByAgent: { threadId: requestMessage?.senderThreadId } }
                 : {}
-              : askedByAgent(
-                  current.thread,
-                  acceptedMessages.find((message) => message.id === acceptedRun.userMessageId),
-                );
+              : askedByAgent(current.thread, acceptedMessage);
           // The earlier attempt's workspace commands are already recorded, so a resumed
           // setup needs its own ids to bind the new worktree.
           const commandId = resumesEmptyWorktree
@@ -1940,6 +1964,8 @@ const make = Effect.gen(function* () {
           yield* schedulePreparation(
             {
               ...preparation,
+              ...preparationMessage(acceptedRun, acceptedMessage),
+              modelSelection: acceptedRun?.modelSelection ?? committedThread.modelSelection,
               commandId,
               ...askedBy,
               workspaceStrategy: preparationStrategy,
@@ -2056,23 +2082,12 @@ const make = Effect.gen(function* () {
       {
         commandId: input.commandId,
         projectId: thread.projectId,
+        modelSelection: run.modelSelection,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
-        ...(message === undefined
-          ? {}
-          : {
-              initialMessage: {
-                text: message.text,
-                attachments: message.attachments,
-                ...(message.scheduledTaskId === undefined
-                  ? {}
-                  : { scheduledTaskId: message.scheduledTaskId }),
-                ...(message.context ? { context: message.context } : {}),
-                ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
-              },
-            }),
+        ...preparationMessage(run, message),
       },
       input.threadId,
       run.id,

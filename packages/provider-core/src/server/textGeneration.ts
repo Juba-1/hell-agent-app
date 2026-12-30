@@ -48,6 +48,7 @@ export interface PrContentGenerationResult {
 }
 
 export interface BranchNameGenerationInput {
+  readonly threadModelSelection?: ModelSelection;
   naming?: BranchNamingOptions | undefined;
   cwd: string;
   message: string;
@@ -63,6 +64,7 @@ export interface BranchNameGenerationResult {
 }
 
 export interface ThreadTitleGenerationInput {
+  readonly threadModelSelection?: ModelSelection;
   linkedContext?: string | undefined;
   cwd: string;
   message: string;
