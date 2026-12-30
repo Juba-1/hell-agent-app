@@ -4280,6 +4280,7 @@ const make = Effect.gen(function* () {
                     ? {}
                     : { linkOrigin: parent.thread.linkOrigin }),
                   launchedFrom: { threadId: scope.thread.threadId },
+                  ...(request.group === undefined ? {} : { group: request.group }),
                   ...(initialMessage === undefined ? {} : { initialMessage }),
                 }),
                 (result) =>
@@ -4408,6 +4409,7 @@ const make = Effect.gen(function* () {
                 creationSource: projection.thread.creationSource,
                 providerInstanceId: projection.thread.modelSelection.instanceId,
                 model: projection.thread.modelSelection.model,
+                ...(scope.threadGroups === true ? { group: projection.thread.group ?? null } : {}),
               } satisfies OrchestratorMcpCreatedThread;
             }),
           { concurrency: 1 },
