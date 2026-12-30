@@ -120,7 +120,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import { OPENCODE_PROVIDER, openCodePermissionRequestKind } from "../adapter.ts";
+import { OPENCODE_PROVIDER, explicitResetAt, openCodePermissionRequestKind } from "../adapter.ts";
 import {
   appNotesText,
   recordAppNotes,
@@ -708,10 +708,7 @@ const isGoalShowTurn = (turn: OrchestrationV2ProviderTurn) =>
   turn.nativeTurnRef?.nativeId?.startsWith(GOAL_SHOW) === true;
 
 // OpenCode's claude-agent reports a spent Claude plan as provider.unknown with Claude's own text.
-const claudeUsageLimit = (message: string | undefined) =>
-  message !== undefined && /^You've hit your [^\n·]*\blimit\b/.test(message)
-    ? { resetAt: /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+Z)\.?\s*$/.exec(message)?.[1] ?? null }
-    : undefined;
+const isClaudeUsageLimit = (message: string) => /^You've hit your [^\n·]*\blimit\b/.test(message);
 
 // OpenCode types an empty balance as provider.quota too, but it answers
 // that with HTTP 402 and it never resets. Usage windows and budgets are 429.
@@ -723,15 +720,22 @@ const isUsageLimit = (error: {
 }) =>
   (error.type === "provider.quota" && error.status !== 402) ||
   (error.type === "provider.rate-limit" && !isServerFault(error.response?.body)) ||
-  claudeUsageLimit(error.message) !== undefined;
+  isClaudeUsageLimit(error.message);
 
 // ChatGPT-backed OpenAI models put the usage-limit reset in the 429 body as Unix seconds.
 const decodeUsageLimitBody = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.Struct({ resets_at: Schema.Finite }) })),
 );
-const usageLimitResetAt = (body: string | undefined) =>
-  decodeUsageLimitBody(body).pipe(
-    Option.flatMap(({ error }) => DateTime.make(error.resets_at * 1000)),
+const usageLimitResetAt = (error: {
+  readonly message: string;
+  readonly response?: { readonly body?: string | undefined } | undefined;
+}) =>
+  DateTime.make(explicitResetAt(error.message) ?? "").pipe(
+    Option.orElse(() =>
+      decodeUsageLimitBody(error.response?.body).pipe(
+        Option.flatMap(({ error }) => DateTime.make(error.resets_at * 1000)),
+      ),
+    ),
     Option.map(DateTime.formatIso),
     Option.getOrNull,
   );
@@ -1964,6 +1968,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           message: readableProviderErrorMessage(error.message, error.status, error.response?.body),
           code: error.type,
           class: isUsageLimit(error) ? "usage_limit" : "provider_error",
+          resetAt: usageLimitResetAt(error),
           retryable: true,
         }),
         startedAt,
@@ -3930,7 +3935,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               message: readableProviderErrorMessage(message, status, response?.body),
               code: type,
               class: isUsageLimit(event.data.error) ? "usage_limit" : "provider_error",
-              resetAt: claudeUsageLimit(message)?.resetAt ?? usageLimitResetAt(response?.body),
+              resetAt: usageLimitResetAt(event.data.error),
             }),
           });
         }

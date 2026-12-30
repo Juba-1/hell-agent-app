@@ -1068,6 +1068,16 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       undefined,
     ],
     [
+      "usage_limit",
+      {
+        type: "provider.rate-limit",
+        message:
+          "Your Vercel Token Pass 5-hour limit is used up. It resets in 2h 18m (2026-12-29T00:24:28Z). Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass. To use moonshotai/kimi-k3 on AI Gateway credits until then, switch to an AI Gateway API key.",
+        status: 429,
+      },
+      "2026-12-29T00:24:28.000Z",
+    ],
+    [
       "provider_error",
       {
         type: "provider.rate-limit",
@@ -5687,8 +5697,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
   it.effect("fails a turn whose provider retries outlast the retry budget", () =>
     Effect.gen(function* () {
       const error = {
-        type: "provider.transport",
-        message: "Can't reach llm-proxy.invalid. Check the network connection.",
+        type: "provider.rate-limit",
+        message:
+          "Your Vercel Token Pass 5-hour limit is used up. It resets in 2h 18m (2026-12-29T00:24:28Z). Upgrade to Token Pass Plus to remove the 5-hour limit.",
+        status: 429,
       };
       const retryDelayMs = 30_000;
       const attempts = Array.from(
@@ -5723,7 +5735,12 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         .awaitTerminal()
         .pipe(Effect.timeoutOption("5 seconds"), TestClock.withLive);
       assert.isTrue(Option.isSome(terminal), "the turn is still retrying after the retry budget");
-      assert.deepInclude(Option.getOrThrow(terminal), { status: "failed" });
+      const { status, failure } = Option.getOrThrow(terminal);
+      assert.equal(status, "failed");
+      assert.deepInclude(failure, {
+        class: "usage_limit",
+        resetAt: "2026-12-29T00:24:28.000Z",
+      });
     }),
   );
 

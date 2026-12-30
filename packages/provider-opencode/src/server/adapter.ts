@@ -151,13 +151,16 @@ interface ActiveOpenCodeRetry {
 
 const isUsageLimitMessage = (message: string) =>
   /^You've hit your [^\n·]*\blimit\b/.test(message) ||
-  /\b(?:usage|rate)[ _-]?limit\b|\btoo[ _]many[ _]requests\b|\bquota\b|\busage exceeded\b|\bfree messages\b/iu.test(
+  /\b(?:usage|rate)[ _-]?limit\b|\btoo[ _]many[ _]requests\b|\bquota\b|\busage exceeded\b|\bfree messages\b|\blimit is used up\b/iu.test(
     message,
   );
 
-// OpenCode may run in a different time zone, so only accept an explicit offset or UTC.
-const explicitResetAt = (message: string) =>
-  /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))\.?\s*$/iu.exec(message)?.[1] ?? null;
+// OpenCode may run in a different time zone, so only accept an explicit offset or UTC. Vercel's
+// Token Pass puts the time in parentheses mid-message: "It resets in 2h 18m (2026-12-29T00:24:28Z)."
+export const explicitResetAt = (message: string) =>
+  /\bResets at (\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))\.?\s*$/iu.exec(message)?.[1] ??
+  /\bresets in [^()\n]*\((\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))\)/iu.exec(message)?.[1] ??
+  null;
 
 const withRetryResetAt = (
   failure: OrchestrationV2ProviderFailure,
