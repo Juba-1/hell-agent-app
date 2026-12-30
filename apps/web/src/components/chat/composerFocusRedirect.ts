@@ -38,6 +38,9 @@ export const TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR = [
   '[data-context-menu="true"]',
 ].join(",");
 
+// The narrow right panel is itself a sheet and still handles its shortcuts.
+export const PANEL_SHORTCUT_LAYER_SELECTOR = `:is(${TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR}):not([data-slot="sheet-popup"])`;
+
 /** Whether a modal covers a chat's composer. The right panel's sheet can hold a side chat, so it covers only the main chat. */
 export function isComposerBehindModal(doc: Document, chat: { readonly embedded: boolean }) {
   return (
