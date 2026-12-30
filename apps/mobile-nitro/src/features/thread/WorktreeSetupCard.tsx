@@ -30,6 +30,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { Shimmer } from "../../ui/Shimmer.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { resolveWorktreeSetupSnapshot, worktreeSetupCardMode } from "./worktreeSetupState.ts";
+import { presentSheet } from "../../ui/uikit.ts";
 
 export interface WorktreeSetupCardProps {
   readonly environmentId: EnvironmentId;
@@ -178,7 +179,7 @@ export function openWorktreeSetupDetails(props: WorktreeSetupCardProps) {
       detailsSheet,
     );
   }
-  uikit().presentSheet(
+  presentSheet(
     detailsSheet,
     mNow(msg("Worktree setup")),
     "",
