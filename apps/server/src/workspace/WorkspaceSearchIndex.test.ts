@@ -627,6 +627,90 @@ it.live("finds plain whole-word phrase hits past the line preview", () =>
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
+it.live("keeps a bare type: in field searches alongside file filters", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped();
+    yield* fileSystem.writeFileString(
+      path.join(cwd, "fields.ts"),
+      `type: string;\nname: string;\n${" ".repeat(600)}type: string;\n${" ".repeat(600)}mytype: string;\n`,
+    );
+    yield* fileSystem.writeFileString(
+      path.join(cwd, "fields.md"),
+      `type: string;\n${" ".repeat(600)}type: string;\n`,
+    );
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+    const search = (options: {
+      query: string;
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      useRegex?: boolean;
+    }) =>
+      index.searchContents({
+        limit: 10,
+        caseSensitive: false,
+        wholeWord: false,
+        useRegex: false,
+        ...options,
+      });
+
+    for (const options of [
+      { query: "type: string" },
+      { query: "TYPE: string", wholeWord: true },
+      { query: "type: str.ng", useRegex: true },
+    ]) {
+      const result = yield* search(options);
+      expect(
+        result.matches.filter((match) => match.path === "fields.ts" && match.lineNumber <= 2),
+      ).toEqual([
+        {
+          path: "fields.ts",
+          lineNumber: 1,
+          lineContent: "type: string;",
+          matchRanges: [{ start: 0, end: 12 }],
+        },
+      ]);
+      expect(result.matches.some((match) => match.path === "fields.md")).toBe(true);
+    }
+
+    for (const options of [
+      { query: "*.ts type: string", wholeWord: true },
+      { query: "*.ts type: str.ng", wholeWord: true, useRegex: true },
+    ]) {
+      const result = yield* search(options);
+      expect(
+        result.matches.map((match) => [match.path, match.lineNumber, match.matchRanges]),
+      ).toEqual([
+        ["fields.ts", 1, [{ start: 0, end: 12 }]],
+        ["fields.ts", 3, []],
+      ]);
+    }
+
+    for (const options of [
+      { query: "type:ts type: string", caseSensitive: true, wholeWord: true },
+      { query: "TYPE:TS type: string", wholeWord: true },
+      { query: "type: string TYPE:TS", wholeWord: true },
+      { query: "type:ts type: string", wholeWord: true },
+      { query: "type:ts type: str.ng", wholeWord: true, useRegex: true },
+    ]) {
+      const result = yield* search(options);
+      expect(
+        result.matches
+          .filter((match) => match.path === "fields.ts")
+          .map((match) => [match.lineNumber, match.matchRanges]),
+      ).toEqual([
+        [1, [{ start: 0, end: 12 }]],
+        [3, []],
+      ]);
+    }
+
+    expect((yield* search({ query: "TYPE:TS type: string", caseSensitive: true })).matches).toEqual(
+      [],
+    );
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
 it.live("finds non-ASCII capitals as typed with match case off", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
