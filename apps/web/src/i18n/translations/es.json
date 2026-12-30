@@ -13265,5 +13265,11 @@
   "b6a3887f9f88accc": ["Mixto · conectado en ", ["count"], " de ", ["total"]],
   "48f84d1e9a268072": ["Mixto · sesión iniciada en ", ["count"], " de ", ["total"]],
   "e093287cf174e3bb": "Sin permiso para cambiarlo",
-  "2b2a670d42a82cb0": "Desactivado"
+  "2b2a670d42a82cb0": "Desactivado",
+  "4aac86fe315944c1": "Moviendo a worktree…",
+  "6bd4c46bc29e6252": "Mover a un nuevo worktree",
+  "3db70727fe49e7da": "Movido a un nuevo worktree",
+  "1233bc04fbbaaf15": "No se pudo mover a un nuevo worktree",
+  "4f86e8bdea30ccbe": "Error en el script de configuración del worktree",
+  "ab9142991cdd8544": "Se omitieron algunos repositorios"
 }

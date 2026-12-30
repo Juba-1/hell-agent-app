@@ -34,6 +34,8 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
   const { canChangeThreadBranch } = gitActions;
+  const usesWorktreePromotion = gitActions.supportsWorktreePromotion === true;
+  const canPromoteWorktree = gitActions.canPromoteToWorktree === true;
 
   const gitStatus = useEnvironmentQuery(
     selectedThread !== null && selectedThreadCwd !== null
@@ -72,6 +74,10 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
     worktreeBaseBranchOverride ?? currentBranch ?? selectedThread?.branch ?? "main";
   const baseBranch = trimAsciiWhitespace(worktreeBaseBranch);
   const [worktreeBranchName, setWorktreeBranchName] = useState("");
+  const newWorktreeBranch = sanitizeNewRefName(worktreeBranchName);
+  const worktreeSubmitDisabled = usesWorktreePromotion
+    ? !canPromoteWorktree || busy
+    : !canChangeThreadBranch || busy || baseBranch.length === 0 || newWorktreeBranch.length === 0;
 
   const isThisCheckout = (branch: (typeof availableBranches)[number]) =>
     branch.current || branch.worktreePath === currentWorktreePath;
@@ -127,26 +133,22 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
           label={gt`New branch`}
           value={worktreeBranchName}
           onChangeText={setWorktreeBranchName}
-          placeholder="feature/mobile-thread"
+          placeholder={
+            usesWorktreePromotion ? gt`Optional (auto-generated)` : "feature/mobile-thread"
+          }
           autoCapitalize="none"
           autoCorrect={false}
           accessibilityLabel={gt`Worktree branch name`}
         />
         <SheetActionButton
           icon="square.split.2x1"
-          label={gt`Create worktree`}
+          label={usesWorktreePromotion ? gt`Move to new worktree` : gt`Create worktree`}
           tone="primary"
-          disabled={
-            !canChangeThreadBranch ||
-            busy ||
-            baseBranch.length === 0 ||
-            worktreeBranchName.trim().length === 0
-          }
+          disabled={worktreeSubmitDisabled}
           onPress={() => {
-            const newBranch = worktreeBranchName.trim();
-            if (baseBranch.length === 0 || newBranch.length === 0) return;
+            if (worktreeSubmitDisabled) return;
             void gitActions
-              .onCreateSelectedThreadWorktree({ baseBranch, newBranch })
+              .onCreateSelectedThreadWorktree({ baseBranch, newBranch: newWorktreeBranch })
               .then((result) => {
                 if (result === null || !navigation.isFocused()) return;
                 setWorktreeBranchName("");

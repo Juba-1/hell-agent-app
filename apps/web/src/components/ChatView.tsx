@@ -133,7 +133,13 @@ import {
 } from "./chat/threadSelections";
 import { useChatShortcuts } from "./chat/useChatShortcuts";
 import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
-import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
+import { canPromoteThreadToWorktree } from "@t3tools/client-runtime/state/models";
+import {
+  canMoveThreadWorkspaceAtom,
+  canPromoteThreadToWorktreeAtom,
+  isPromotingThreadToWorktreeAtom,
+  promoteThreadToWorktree,
+} from "../state/threadWorkspace";
 import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Option from "effect/Option";
@@ -2749,6 +2755,31 @@ export default function ChatView(props: ChatViewProps) {
     isGitRepo,
     tracksGitRepositories: worktreeRepositoryChoices.tracksGitRepositories,
   });
+  const serverCanPromoteToWorktree =
+    useAtomValue(canPromoteThreadToWorktreeAtom(environmentId)) === true;
+  const isPromotingToWorktree =
+    useAtomValue(isPromotingThreadToWorktreeAtom(routeThreadKey)) === true;
+  const canPromoteActiveThreadToWorktree =
+    isServerThread &&
+    workspaceLocked &&
+    workspaceModesOffered &&
+    !isSendBusy &&
+    !isPreparingWorktree &&
+    canPromoteThreadToWorktree({
+      thread: serverThread,
+      project: activeProject,
+      serverSupportsWorktreePromotion: serverCanPromoteToWorktree,
+      canOperateThread: serverCanPromoteToWorktree,
+      scratchWorkspaceRoot: activeProjectIsScratch ? activeProject?.workspaceRoot : null,
+    });
+  const handlePromoteToWorktree = () => {
+    if (!canPromoteActiveThreadToWorktree || serverThread === null) return;
+    void promoteThreadToWorktree(
+      scopeThreadRef(serverThread.environmentId, serverThread.id),
+      messages,
+    );
+  };
+  const handlePromoteToWorktreeStable = useStableCallback(handlePromoteToWorktree);
   const showComposerContextStrip =
     !embedded &&
     shouldShowComposerContextStrip({
@@ -4613,7 +4644,7 @@ export default function ChatView(props: ChatViewProps) {
                                               ? gt`Could not load conversation`
                                               : threadDetailLoading
                                                 ? gt`Messages loading`
-                                                : worktreeSetupBlocksSend
+                                                : worktreeSetupBlocksSend || isPromotingToWorktree
                                                   ? gt`Preparing worktree`
                                                   : projectCloneSendBlockReason))
                                 }
@@ -4750,6 +4781,10 @@ export default function ChatView(props: ChatViewProps) {
                                   showBranchControls={isGitRepo}
                                   {...(routeKind === "draft" && draftId ? { draftId } : {})}
                                   onEnvModeChange={onEnvModeChangeStable}
+                                  {...(canPromoteActiveThreadToWorktree
+                                    ? { onPromoteToWorktree: handlePromoteToWorktreeStable }
+                                    : {})}
+                                  isPromotingToWorktree={isPromotingToWorktree}
                                   startFromOrigin={startFromOrigin}
                                   onStartFromOriginChange={onStartFromOriginChange}
                                   envMode={envMode}
@@ -4889,6 +4924,10 @@ export default function ChatView(props: ChatViewProps) {
                     ? { onEnvironmentChange: onEnvironmentChangeStable }
                     : {})}
                   onEnvModeChange={onEnvModeChangeStable}
+                  {...(canPromoteActiveThreadToWorktree
+                    ? { onPromoteToWorktree: handlePromoteToWorktreeStable }
+                    : {})}
+                  isPromotingToWorktree={isPromotingToWorktree}
                   envMode={envMode}
                   {...(canOverrideServerThreadEnvMode
                     ? {
