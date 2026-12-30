@@ -4,10 +4,14 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -17,11 +21,19 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
+import { isStorageUnavailable } from "./RunExecutionService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+
+const storageRetry = Schedule.exponential("1 second").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.seconds(5))),
+  ),
+  Schedule.upTo({ duration: Duration.hours(1) }),
+);
 
 // The provider already has a buffered wake's text, so the stored copy can be cut to fit a message.
 function bufferedWakeText(text: string): string {
@@ -292,7 +304,33 @@ export const layer = Layer.effectDiscard(
             creationSource: request.delivery === "message_text" ? "server" : "provider",
           })
           .pipe(Effect.tap((dispatched) => followRun(request, messageId, dispatched)));
-        yield* (request.dispatchIfCurrent ?? Effect.asSome)(dispatch).pipe(
+        const startedAt = yield* DateTime.now;
+        // Not every adapter withdraws its wake after a Stop or a provider change.
+        const isStillWanted = threads
+          .getThreadRecords(request.threadId, ["turnItems"], {
+            turnItemTypes: ["run_interrupt_request"],
+          })
+          .pipe(
+            Effect.map(
+              ({ thread, turnItems }) =>
+                thread.modelSelection.instanceId === projection.thread.modelSelection.instanceId &&
+                !turnItems.some(
+                  (stop) =>
+                    stop.startedAt !== null && DateTime.isGreaterThan(stop.startedAt, startedAt),
+                ),
+            ),
+          );
+        let isRetry = false;
+        yield* Effect.gen(function* () {
+          if (isRetry && !(yield* isStillWanted)) return yield* clearWake(request);
+          isRetry = true;
+          yield* (request.dispatchIfCurrent ?? Effect.asSome)(dispatch);
+        }).pipe(
+          // Providers never repeat a wake, so a full or locked database only delays it.
+          Effect.retry({
+            while: (error) => isStorageUnavailable(Cause.fail(error)),
+            schedule: storageRetry,
+          }),
           // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
           Effect.catchTags({
             ThreadManagementProviderInstanceDisabledError: (error) =>
