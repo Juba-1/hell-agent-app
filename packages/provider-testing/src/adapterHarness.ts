@@ -198,6 +198,7 @@ export interface OpenHarnessOptions {
 }
 
 export interface StartTurnOptions {
+  readonly sideChatParentThreadId?: ThreadId;
   readonly runId?: RunId;
   readonly attemptId?: RunAttemptId;
   readonly rootNodeId?: NodeId;
@@ -737,6 +738,9 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
         const input: ProviderAdapter.ProviderAdapterTurnInput = {
           appThread: thread,
           threadId,
+          ...(turnOptions.sideChatParentThreadId === undefined
+            ? {}
+            : { sideChatParentThreadId: turnOptions.sideChatParentThreadId }),
           runId,
           runOrdinal: ordinal,
           providerTurnOrdinal,
