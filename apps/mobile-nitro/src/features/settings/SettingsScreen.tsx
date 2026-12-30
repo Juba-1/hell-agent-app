@@ -3,6 +3,7 @@ import {
   hiddenSettingsVisible,
   isHiddenSettingsPhrase,
 } from "@t3tools/client-runtime/hidden-settings";
+import { useHiddenSettingsState } from "./useHiddenSettings.ts";
 import { languageSearchTerms } from "@t3tools/client-runtime/locales";
 import { msg, type Msg } from "gt-i18n";
 import { useMemo, useState } from "react";
@@ -651,7 +652,7 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`beta`,
             msg({ context: "settings search keyword" })`linked environments`,
             msg({ context: "settings search keyword" })`background compaction`,
-            ...(input.hiddenSettings ? [msg("Fold background updates")] : []),
+            ...(input.hiddenSettings ? [msg("Captain mode"), msg("Fold background updates")] : []),
             msg("Delete old tool calls"),
           ],
           open: openPage("Labs"),
@@ -728,7 +729,7 @@ export function SettingsScreen() {
       : (account.email ?? m(msg("Signed in")));
   const environmentCount = catalog.entries.size;
   const { noServerTargets, hasAgentFeedback } = environmentMenu;
-  const hiddenSettings = hiddenSettingsVisible(preferences);
+  const hiddenSettings = hiddenSettingsVisible(useHiddenSettingsState());
   const allSections = useMemo(
     () =>
       settingsSections({
