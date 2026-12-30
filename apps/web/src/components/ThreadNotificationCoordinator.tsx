@@ -63,6 +63,7 @@ import { hasUnseenPermissionDenial } from "@t3tools/client-runtime/state/thread-
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import {
   buildSidebarProjectSnapshots,
+  resolveHiddenProjectRefs,
   resolveSidebarProjectScope,
 } from "../sidebarProjectGrouping";
 import { useUiStateStore } from "../uiStateStore";
@@ -759,14 +760,17 @@ export function startThreadNotifications(
   };
 
   const syncSidebarScope = () => {
-    const { sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } = useUiStateStore.getState();
+    const { hiddenProjectKeys, sidebarExcludedEnvironmentIds, sidebarProjectScopeKeys } =
+      useUiStateStore.getState();
     excludedEnvironmentIds = new Set(sidebarExcludedEnvironmentIds);
     const settings = selectProjectGroupingSettings(getClientSettings());
+    const projects = registry.get(environmentProjects.projectsAtom);
     const groups = buildSidebarProjectSnapshots(
       {
-        projects: registry.get(environmentProjects.projectsAtom),
+        projects,
         settings,
         excludedEnvironmentIds,
+        hiddenProjectRefs: resolveHiddenProjectRefs({ projects, settings, hiddenProjectKeys }),
         groupScratchProjects: true,
         primaryEnvironmentId: registry.get(primaryEnvironmentIdAtom),
         resolveEnvironmentLabel: () => null,
@@ -784,6 +788,7 @@ export function startThreadNotifications(
   const unsubscribeSidebarScope = useUiStateStore.subscribe((state, previous) => {
     if (
       state.sidebarProjectScopeKeys !== previous.sidebarProjectScopeKeys ||
+      state.hiddenProjectKeys !== previous.hiddenProjectKeys ||
       state.sidebarExcludedEnvironmentIds !== previous.sidebarExcludedEnvironmentIds
     ) {
       syncSidebarScope();

@@ -6,6 +6,7 @@ import {
   buildSidebarProjectPickerEntries,
   buildSidebarProjectSnapshots,
   filterSidebarProjectScopeKeysByEnvironment,
+  resolveHiddenProjectRefs,
   resolveSidebarProjectScope,
 } from "./sidebarProjectGrouping";
 import type { Project } from "./types";
@@ -73,6 +74,38 @@ describe("environment grouping", () => {
     expect(
       buildPhysicalToLogicalProjectKeyMap({ ...differentOptions, primaryEnvironmentId: null }),
     ).not.toBe(changed);
+  });
+
+  it("hides a project's checkouts on every machine, also ones added later", () => {
+    const work = makeProject({ repositoryIdentity });
+    const personal = makeProject({
+      id: ProjectId.make("personal"),
+      workspaceRoot: "/tmp/personal",
+    });
+    const lateCheckout = makeProject({ repositoryIdentity, environmentId: remoteEnvironmentId });
+    const projects = [work, personal, lateCheckout];
+    const hiddenProjectRefs = resolveHiddenProjectRefs({
+      projects,
+      settings: defaultGroupingSettings,
+      hiddenProjectKeys: [`${primaryEnvironmentId}:/tmp/shared-repo`],
+    });
+    const groups = buildSidebarProjectSnapshots({
+      projects,
+      settings: defaultGroupingSettings,
+      hiddenProjectRefs,
+      primaryEnvironmentId,
+      resolveEnvironmentLabel: () => null,
+    });
+    const hidden = groups.find((group) => group.hidden)!;
+
+    expect(hidden.memberProjects).toHaveLength(2);
+    // All projects and a saved filter on the hidden project both list only what is left.
+    for (const keys of [[], [hidden.projectKey]]) {
+      expect(resolveSidebarProjectScope({ groups, keys })).toMatchObject({
+        projectScopeKeys: [],
+        scopedProjectKeys: new Set([`${primaryEnvironmentId}:personal`]),
+      });
+    }
   });
 
   it("keeps the project when switching hosts through an empty selection", () => {

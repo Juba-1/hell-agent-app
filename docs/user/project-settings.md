@@ -17,6 +17,7 @@ Use the **"Applying settings for …"** selector at the top of Settings (web/des
 
 - **Pin**: Pinned projects sort first in project pickers, the command palette, the sidebar filter, and mobile (`mod+shift+p` on a highlighted row, or **Settings → Projects**).
 - **Archive**: Archive finished projects in **Settings → Projects** (mobile: **Settings → Projects → Organize**). Archived projects leave pickers while keeping their threads, settings, and files; unarchive anytime from Settings.
+- **Hide on this device** (web/desktop): Turn it on in **Settings → Projects**, for example to keep work projects off a personal computer. The project and its threads leave the sidebar, pickers, command palette and notifications on this device only. Other devices still show them. Turn it off in the same place.
 - Pinning or archiving a project that exists on multiple machines requires all of those machines to be connected.
 
 ## Project icons and multi-repo projects

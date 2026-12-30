@@ -18,6 +18,7 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
     projectOrder: [],
     sidebarProjectScopeKeys: [],
     sidebarExcludedEnvironmentIds: [],
+    hiddenProjectKeys: [],
     threadLastVisitedAtById: {},
     defaultAdvertisedEndpointKey: null,
     pullRequestMergeMethod: "merge",
@@ -69,6 +70,7 @@ describe("parsePersistedState", () => {
   it("hydrates raw UI-owned state without server entities", () => {
     const parsed = parsePersistedState({
       sidebarExcludedEnvironmentIds: ["studio", "", " ", "offline-host", "studio"],
+      hiddenProjectKeys: ["studio:/work", "", "studio:/work"],
       projectExpandedById: {
         logical: false,
         invalid: "no" as unknown as boolean,
@@ -92,6 +94,7 @@ describe("parsePersistedState", () => {
       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
       sidebarProjectScopeKeys: [],
       sidebarExcludedEnvironmentIds: ["studio", "offline-host"],
+      hiddenProjectKeys: ["studio:/work"],
       pullRequestMergeMethod: "merge",
     });
   });
@@ -191,6 +194,7 @@ describe("uiStateStore persistence", () => {
   it("persists raw UI preferences including thread visit markers", () => {
     const state = makeUiState({
       sidebarExcludedEnvironmentIds: [EnvironmentId.make("studio")],
+      hiddenProjectKeys: ["studio:/work"],
       projectExpandedById: {
         logical: false,
       },
@@ -207,6 +211,7 @@ describe("uiStateStore persistence", () => {
       localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",
     ) as PersistedUiState;
     expect(persisted).toEqual({
+      hiddenProjectKeys: ["studio:/work"],
       projectExpandedById: {
         logical: false,
       },
