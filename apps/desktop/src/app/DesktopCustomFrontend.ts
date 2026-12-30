@@ -189,14 +189,16 @@ const make = Effect.gen(function* () {
   );
 
   const restore = Effect.gen(function* () {
-    // Recovery must work even when the settings file has become unwritable.
-    if (current) {
-      current = undefined;
-      yield* FiberHandle.clear(watcher);
-      yield* reload;
-    }
-    const saved = yield* settings.setCustomFrontend(null).pipe(Effect.isSuccess);
-    yield* notify;
+    // A retry would skip the reload, so an interrupt must not stop this halfway.
+    const saved = yield* Effect.gen(function* () {
+      // Recovery must work even when the settings file has become unwritable.
+      if (current) {
+        current = undefined;
+        yield* FiberHandle.clear(watcher);
+        yield* reload;
+      }
+      return yield* settings.setCustomFrontend(null).pipe(Effect.isSuccess, Effect.tap(notify));
+    }).pipe(Effect.uninterruptible);
     if (!saved) {
       yield* dialog
         .showMessageBox({

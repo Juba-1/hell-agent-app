@@ -12,15 +12,18 @@ If your agent is editing T3 Code on the same machine as your desktop app, paste 
 I want to see your UI edits live in my running T3 Code desktop app.
 Reuse the Vite server for the worktree you're editing, or start one
 with `vp run dev:web` from that worktree's root. Don't start a backend.
-Send me the exact Local URL as soon as Vite is ready, and keep Vite
-running while you work.
+As soon as Vite is ready, run `t3 frontend use <Local URL>` to switch
+my app to it. If that fails, send me the URL. Keep Vite running while
+you work.
 ```
 
-**If you’re an agent following this guide**, send the URL with instructions to open **View → Use Custom Frontend…** in the desktop app, paste the URL, and choose **Trust and Use** if the user trusts the checkout. For [Tailscale or LAN](#connect-over-tailscale-or-a-lan), also send the fingerprint when it appears in the server terminal so the user can compare it before confirming.
+**If you’re an agent following this guide**, and `t3 frontend use` fails or is missing, send the URL with instructions to open **View → Use Custom Frontend…** in the desktop app, paste the URL, and choose **Trust and Use** if the user trusts the checkout. For [Tailscale or LAN](#connect-over-tailscale-or-a-lan), also send the fingerprint when it appears in the server terminal so the user can compare it before confirming.
 
 ## Choose a frontend
 
 Open **View → Use Custom Frontend…** in the desktop app. On Windows and Linux, tap **Alt** to show the menu. Paste a development server URL or a build folder path, then choose **Trust and Use**. T3 Code remembers this choice on this device.
+
+From a terminal on the same machine, `t3 frontend use <URL or folder>` does the same without asking, `t3 frontend status` shows what’s in use, and `t3 frontend restore` switches back. Servers that need a fingerprint check still go through the menu.
 
 - **Live edits** — In a compatible T3 Code checkout, run `vp run dev:web` and paste the **Local** URL. React and CSS changes usually appear without a page reload. Changes outside a component can reload the whole window.
 - **Built files** — Paste the full path to the folder containing `index.html`, such as `~/projects/t3code/apps/web/dist`, or choose **Browse…**. T3 Code watches the folder and reloads when the build changes.

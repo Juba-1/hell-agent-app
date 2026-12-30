@@ -16,6 +16,16 @@ import * as Pages from "./DesktopFrontendPages.ts";
 
 const PICKER_HEIGHT = 355;
 
+/** Null when the user does not have to approve the candidate. */
+export function frontendApproval(candidate: CustomFrontend, saved: CustomFrontend | null) {
+  if (!("server" in candidate)) return null;
+  const known = saved && "server" in saved && saved.server === candidate.server;
+  const changed = known && saved.publicKey !== candidate.publicKey;
+  const url = new URL(candidate.server);
+  const local = isLocalLoopbackHost(url.hostname);
+  return !changed && (known || local) ? null : { ...candidate, changed, url, local };
+}
+
 export const pickCustomFrontend = Effect.fn("desktop.menu.pickCustomFrontend")(function* (
   getSaved: Effect.Effect<CustomFrontend | null>,
   choose: DesktopCustomFrontend["Service"]["choose"],
@@ -51,16 +61,12 @@ export const pickCustomFrontend = Effect.fn("desktop.menu.pickCustomFrontend")(f
   const runSubmit = yield* FiberHandle.makeRuntime<never>();
   const approve = Effect.fn("desktop.menu.approveFrontend")(
     function* (candidate: CustomFrontend) {
-      if (!("server" in candidate)) return true;
       // Another picker may have saved a different checkout since this one opened.
-      const saved = yield* getSaved;
-      const known = saved && "server" in saved && saved.server === candidate.server;
-      const changed = known && saved.publicKey !== candidate.publicKey;
-      const url = new URL(candidate.server);
-      const local = isLocalLoopbackHost(url.hostname);
-      if (!changed && (known || local)) return true;
+      const approval = frontendApproval(candidate, yield* getSaved);
+      if (!approval) return true;
+      const { server, publicKey, changed, url, local } = approval;
 
-      const details = [candidate.server];
+      const details = [server];
       if (url.protocol === "http:" && !local && !isTailnetHost(url.hostname)) {
         details.push(
           m(
@@ -76,7 +82,7 @@ export const pickCustomFrontend = Effect.fn("desktop.menu.pickCustomFrontend")(f
             "Compare this fingerprint with the one printed in the server terminal. Only continue if they match and you trust the network.",
           ),
         ),
-        serverFingerprint(candidate.publicKey),
+        serverFingerprint(publicKey),
       );
       const confirmation = yield* dialog.showMessageBox(
         {

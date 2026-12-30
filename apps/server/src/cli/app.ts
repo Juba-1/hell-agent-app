@@ -7,9 +7,11 @@ import * as NodeOS from "node:os";
 import {
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationErrorCode,
-  DesktopAppActivationResponse,
+  DesktopAppControlResponse,
   type DesktopAppActivationPlatform,
   type DesktopAppActivationRequest,
+  type DesktopAppControlRequest,
+  type DesktopFrontendRequest,
 } from "@t3tools/contracts/desktopAppActivation";
 import {
   MACOS_SOCKET_RECLAIM_INTERVAL_MS,
@@ -34,14 +36,14 @@ import { baseDirFlag } from "./config.ts";
 const CLI_RESPONSE_TIMEOUT_MS = 17_000;
 const SOCKET_RETRY_MS = 200;
 const MAX_RESPONSE_BYTES = 64 * 1024;
-const isDesktopAppActivationResponse = Schema.is(DesktopAppActivationResponse);
+const isDesktopAppControlResponse = Schema.is(DesktopAppControlResponse);
 
 export class DesktopAppSshUnsupportedError extends Schema.TaggedError<DesktopAppSshUnsupportedError>()(
   "DesktopAppSshUnsupportedError",
   {},
 ) {
   override get message(): string {
-    return "`t3 app` only controls a desktop app on the same machine. It cannot run over SSH.";
+    return "This only controls a desktop app on the same machine. It cannot run over SSH.";
   }
 
   override get [CliError.userMessage]() {
@@ -54,7 +56,7 @@ export class DesktopAppPlatformUnsupportedError extends Schema.TaggedError<Deskt
   { platform: Schema.String },
 ) {
   override get message(): string {
-    return `\`t3 app\` is not supported on ${this.platform}.`;
+    return `The T3 Code desktop app is not supported on ${this.platform}.`;
   }
 
   override get [CliError.userMessage]() {
@@ -67,12 +69,11 @@ export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnr
   {
     candidateAddresses: Schema.Array(Schema.String),
     requestId: Schema.String,
-    workspaceRoot: Schema.String,
     cause: Schema.Defect(),
   },
 ) {
   override get message(): string {
-    return "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.";
+    return "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then try again. A running T3 Code server is not enough.";
   }
 }
 
@@ -99,26 +100,26 @@ function isDesktopPlatform(platform: NodeJS.Platform): platform is DesktopAppAct
   return platform === "darwin" || platform === "linux" || platform === "win32";
 }
 
-async function sendDesktopAppActivationRequest(
+async function sendDesktopAppControlRequest(
   input: {
     readonly address: DesktopAppControlAddress;
     readonly fallbackAddress?: DesktopAppControlAddress;
     readonly userId: number | undefined;
-    readonly request: DesktopAppActivationRequest;
+    readonly request: DesktopAppControlRequest;
   },
   retryMs = input.request.platform === "darwin"
     ? MACOS_SOCKET_RECLAIM_INTERVAL_MS + SOCKET_RETRY_MS
     : 0,
-): Promise<DesktopAppActivationResponse> {
+): Promise<DesktopAppControlResponse> {
   // An older desktop may need one poll to reclaim the socket. Never replay a sent request.
   const unavailable = async (error: Error) => {
     if (retryMs > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, SOCKET_RETRY_MS));
-      return sendDesktopAppActivationRequest(input, retryMs - SOCKET_RETRY_MS);
+      return sendDesktopAppControlRequest(input, retryMs - SOCKET_RETRY_MS);
     }
     const { fallbackAddress, userId, request } = input;
     if (fallbackAddress === undefined) throw error;
-    return sendDesktopAppActivationRequest({ address: fallbackAddress, userId, request }, 0);
+    return sendDesktopAppControlRequest({ address: fallbackAddress, userId, request }, 0);
   };
   if (input.address.directory !== null) {
     let stat;
@@ -148,7 +149,7 @@ async function sendDesktopAppActivationRequest(
 
     const finish = (
       result:
-        | { readonly type: "success"; readonly response: DesktopAppActivationResponse }
+        | { readonly type: "success"; readonly response: DesktopAppControlResponse }
         | { readonly type: "failure"; readonly error: Error },
     ) => {
       if (settled) return;
@@ -189,7 +190,7 @@ async function sendDesktopAppActivationRequest(
         });
         return;
       }
-      if (!isDesktopAppActivationResponse(parsed)) {
+      if (!isDesktopAppControlResponse(parsed)) {
         finish({ type: "failure", error: new Error("The desktop app response is invalid.") });
         return;
       }
@@ -224,10 +225,13 @@ const appEnvironment = Config.all({
   sshTty: Config.String("SSH_TTY").pipe(Config.option),
 });
 
-const runAppCommand = Effect.fn("cli.app")(function* (flags: {
-  readonly baseDir: Option.Option<string>;
-  readonly workspaceRoot: Option.Option<string>;
-}) {
+/** Sends one request to the desktop app this user is running on this machine. */
+export const requestDesktopApp = Effect.fn("cli.requestDesktopApp")(function* (
+  baseDirOption: Option.Option<string>,
+  payload:
+    | Pick<DesktopAppActivationRequest, "type" | "workspaceRoot">
+    | Pick<DesktopFrontendRequest, "type" | "source">,
+) {
   const environment = yield* appEnvironment;
   const hostPlatform = yield* HostProcess.Platform;
   if (Option.isSome(environment.sshConnection) || Option.isSome(environment.sshTty)) {
@@ -238,12 +242,9 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
   }
 
   const path = yield* Path.Path;
-  const configuredBaseDir = Option.getOrUndefined(flags.baseDir) ?? environment.t3Home;
+  const configuredBaseDir = Option.getOrUndefined(baseDirOption) ?? environment.t3Home;
   const baseDir = yield* resolveBaseDir(configuredBaseDir);
-  const allowDevFallback = Option.isNone(flags.baseDir) && !environment.t3Home?.trim();
-  const rawWorkspaceRoot =
-    Option.getOrUndefined(flags.workspaceRoot) ?? (yield* HostProcess.WorkingDirectory);
-  const workspaceRoot = path.resolve(yield* expandHomePath(rawWorkspaceRoot));
+  const allowDevFallback = Option.isNone(baseDirOption) && !environment.t3Home?.trim();
   const userId = yield* HostProcess.UserId;
   const resolveAddress = (stateSubdirectory: "userdata" | "dev") =>
     resolveDesktopAppControlAddress({
@@ -255,19 +256,18 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     });
   const random = yield* SecureRandom.SecureRandom;
   const requestId = yield* random.uuidV4();
-  const request: DesktopAppActivationRequest = {
+  const request: DesktopAppControlRequest = {
     version: DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
     requestId,
-    type: "open-workspace",
-    workspaceRoot,
     platform: hostPlatform,
+    ...payload,
   };
   const address = resolveAddress("userdata");
   const fallbackAddress = allowDevFallback ? resolveAddress("dev") : undefined;
 
-  const response = yield* Effect.tryPromise({
+  return yield* Effect.tryPromise({
     try: () =>
-      sendDesktopAppActivationRequest({
+      sendDesktopAppControlRequest({
         address,
         userId,
         ...(fallbackAddress === undefined ? {} : { fallbackAddress }),
@@ -280,7 +280,6 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
             ? [address.address]
             : [address.address, fallbackAddress.address],
         requestId: request.requestId,
-        workspaceRoot,
         cause,
       }),
   }).pipe(
@@ -290,6 +289,20 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
       (error) => Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
     ),
   );
+});
+
+const runAppCommand = Effect.fn("cli.app")(function* (flags: {
+  readonly baseDir: Option.Option<string>;
+  readonly workspaceRoot: Option.Option<string>;
+}) {
+  const path = yield* Path.Path;
+  const rawWorkspaceRoot =
+    Option.getOrUndefined(flags.workspaceRoot) ?? (yield* HostProcess.WorkingDirectory);
+  const workspaceRoot = path.resolve(yield* expandHomePath(rawWorkspaceRoot));
+  const response = yield* requestDesktopApp(flags.baseDir, {
+    type: "open-workspace",
+    workspaceRoot,
+  });
   if (!response.ok) {
     return yield* new DesktopAppRequestFailedError({
       code: response.code,
