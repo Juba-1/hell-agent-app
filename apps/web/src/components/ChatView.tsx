@@ -4110,6 +4110,10 @@ export default function ChatView(props: ChatViewProps) {
       onSendAnnotation={sendPreviewAnnotationStable}
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
+      onCiteAssistantText={citeAssistantTextStable}
+      {...(sideChat.available && sideChatDisabledReason === null
+        ? { onAskAssistantTextInSideChat: askInSideChatStable }
+        : {})}
       onBackToSubagents={subagentsSurfaceAvailable ? addSubagentsSurfaceStable : undefined}
       onOpenInMainView={openSurfaceInMainView}
       terminal={{
