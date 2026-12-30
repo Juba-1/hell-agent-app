@@ -3642,6 +3642,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
         };
         assert.equal(threadStart.config?.["model_reasoning_effort"], "medium");
         assert.notProperty(threadStart.config, "features.async_compaction");
+        assert.notProperty(threadStart.config, "features.mcp_connection_sharing");
         yield* thread.turn("work");
         const turnStart = controller.requests().find((r) => r.method === "turn/start")?.params as {
           readonly effort?: string;
@@ -3689,7 +3690,12 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
             onRequest: (method, _params, _controller, defaultHandle) =>
               method === "config/read"
                 ? Effect.succeed({
-                    config: { model_auto_compact_token_limit: 200_000 },
+                    config: {
+                      model_auto_compact_token_limit: 200_000,
+                      mcp_servers: { docs: { command: "docs-mcp" } },
+                      features: { mcp_connection_sharing: true },
+                      plugins: { "unified-computer-use@openai-bundled": { enabled: true } },
+                    },
                     origins: {},
                   })
                 : defaultHandle(),
@@ -3700,6 +3706,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
           readonly config?: Record<string, unknown>;
         };
         assert.equal(limitedStart.config?.["features.async_compaction"], true);
+        assert.equal(limitedStart.config?.["features.mcp_connection_sharing"], false);
 
         // A failed config read cannot rule that limit out.
         const unread = yield* openCodexHarness({
