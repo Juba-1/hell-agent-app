@@ -21,6 +21,8 @@ export interface ThreadPopout {
   /** The chat, which `openThreadPopout` loads before it lists the window. */
   readonly ChatView: typeof import("./components/ChatView").default;
   readonly stopMirroringStyles: () => void;
+  /** A drop reads this: the page can handle the move after a release before the release. */
+  readonly lastMove: { readonly current: PointerEvent | null };
 }
 
 /**
@@ -325,6 +327,8 @@ export async function openThreadPopout(
     makeNodesWithThisDocument(child.document);
     trackPenPresses(child.document);
     trackInputWindow(child);
+    const lastMove: { current: PointerEvent | null } = { current: null };
+    child.document.addEventListener("pointermove", (move) => void (lastMove.current = move), true);
     const stopMirroringDocument = mirrorDocumentStyles(child.document);
     const stopTrackingWindowButtons = trackWindowButtons(child.document, name);
     const stopMirroringStyles = () => {
@@ -356,6 +360,7 @@ export async function openThreadPopout(
       popups: createPopoutContainer(child.document),
       ChatView: ready[0].ChatView,
       stopMirroringStyles,
+      lastMove,
     };
     // The user closing the window returns the thread to the main window.
     child.addEventListener("pagehide", () => closeThreadPopout(threadRef));
