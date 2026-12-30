@@ -1121,6 +1121,7 @@ function OpenCommandPaletteDialog(props: {
     threadMessageItems,
     leadingMessageValue,
     now: searchNow,
+    holdSearchOrder,
     isSearchPending: isThreadSearchPending,
     isSearchFailed: isThreadSearchFailed,
   } = useCommandPaletteThreadItems({
@@ -3753,6 +3754,7 @@ function OpenCommandPaletteDialog(props: {
           isActionsOnly={isActionsOnly}
           keybindings={keybindings}
           onExecuteItem={executeItem}
+          onInteract={holdSearchOrder}
           onHoverItem={(value) => {
             if (!highlightClearedRef.current) return;
             highlightClearedRef.current = false;
