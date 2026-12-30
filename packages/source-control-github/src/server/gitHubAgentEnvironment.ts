@@ -1,7 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import {
-  type HostAccountChoice,
+  choosesLogin,
   hostAccountsFor,
   readSourceControlHostSettings,
 } from "@t3tools/source-control-core/shared/definition";
@@ -17,9 +17,6 @@ import {
 } from "./gitHubRepositoryResolution.ts";
 
 const NONE: Readonly<Record<string, Redacted.Redacted<string>>> = {};
-
-const choosesLogin = ({ account, owners = {}, repositories = {} }: HostAccountChoice) =>
-  account !== undefined || Object.keys(owners).length > 0 || Object.keys(repositories).length > 0;
 
 /**
  * `GH_TOKEN` for an agent in a checkout whose repository Settings read as a chosen `gh` login,

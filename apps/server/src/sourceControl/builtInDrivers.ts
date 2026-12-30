@@ -4,6 +4,12 @@ import type {
   SourceControlDriverInstance,
 } from "@t3tools/source-control-core/server/driver";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import {
+  choosesLogin,
+  HostCredentialSettings,
+  readSourceControlHostSettings,
+} from "@t3tools/source-control-core/shared/definition";
+import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -12,6 +18,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 
+import * as GitAccountConfig from "../vcs/GitAccountConfig.ts";
 import * as ServerSourceControlHost from "./ServerSourceControlHost.ts";
 import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
 
@@ -102,12 +109,38 @@ export const make = Effect.gen(function* () {
   );
   const kinds = [...drivers.keys()];
 
+  const get = Effect.fn("SourceControlDrivers.get")(function* (kind: SourceControlProviderKind) {
+    const driver = drivers.get(kind);
+    return driver === undefined ? null : yield* Cache.get(builds, driver);
+  });
+
+  const { settings } = yield* SourceControlHost.SourceControlHost;
+  const { connect } = yield* GitAccountConfig.GitAccountConfig;
+  yield* connect(
+    Effect.gen(function* () {
+      const { sourceControlHosts } = yield* settings.get;
+      // Runs before every fetch and push: load no driver without a choice.
+      const kinds = sourceControlDefinitions.definitions.flatMap(({ kind, credentials }) =>
+        credentials?.accountRules === true &&
+        Object.values(
+          readSourceControlHostSettings(HostCredentialSettings, sourceControlHosts[kind]).hosts,
+        ).some(choosesLogin)
+          ? [kind]
+          : [],
+      );
+      const config = yield* Effect.forEach(kinds, (kind) =>
+        get(kind).pipe(Effect.flatMap((driver) => driver?.gitConfig ?? Effect.succeed([]))),
+      );
+      return config.flat();
+    }).pipe(
+      Effect.orElseSucceed(() => []),
+      Effect.withSpan("SourceControlDrivers.gitConfig"),
+    ),
+  );
+
   return SourceControlDrivers.of({
     kinds,
-    get: Effect.fn("SourceControlDrivers.get")(function* (kind) {
-      const driver = drivers.get(kind);
-      return driver === undefined ? null : yield* Cache.get(builds, driver);
-    }),
+    get,
     loaded: () => kinds.flatMap((kind) => loaded.get(kind) ?? []),
   });
 });

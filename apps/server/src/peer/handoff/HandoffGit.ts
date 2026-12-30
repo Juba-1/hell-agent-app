@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
+import * as GitAccountConfig from "../../vcs/GitAccountConfig.ts";
 import { EXCLUDE_NUL_FILES, isNulFileFailure } from "../../vcs/gitNulFiles.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
@@ -384,6 +385,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostPlatform = yield* HostProcess.Platform;
+  const accountConfig = yield* GitAccountConfig.GitAccountConfig;
   // Per-repository claim lock: serializes branch updates and worktree creation per repo,
   // while network submodule clones run outside it on the already-claimed worktree. Each
   // repository's `worktree remove` acts only on its own worktrees, so separate repos never race.
@@ -1880,6 +1882,7 @@ const make = Effect.gen(function* () {
             ...(yield* readSubmoduleHookDisables(parentDir, parentGitDir, sub.name, sub.url)),
           ]).entries(),
         );
+        const accounts = yield* accountConfig.read;
         const cloneEnv = withGitConfigs(
           { ...NON_INTERACTIVE_ENV, GIT_PROTOCOL_FROM_USER: "0" },
           [
@@ -1889,6 +1892,7 @@ const make = Effect.gen(function* () {
             ["submodule.recurse", "false"],
             ["init.defaultBranch", SUBMODULE_PROBE_BRANCH],
             ["init.templateDir", ""],
+            ...accounts,
           ],
           hostPlatform,
         );
@@ -1932,6 +1936,7 @@ const make = Effect.gen(function* () {
             ...subHookDisables,
             ["protocol.ext.allow", "never"],
             ["submodule.recurse", "false"],
+            ...accounts,
           ],
           hostPlatform,
         );
@@ -2079,12 +2084,13 @@ const make = Effect.gen(function* () {
         const candidates = [
           ...new Set([...preferred.filter((name) => name !== null), ...remotes]),
         ].filter((name) => remotes.includes(name));
+        const env = withGitConfigs(noHooksEnv, yield* accountConfig.read, hostPlatform);
         let verified = false;
         for (const name of candidates) {
           yield* git(
             repoRoot,
             [...NO_HOOKS_ARGS, "fetch", "--quiet", "--no-recurse-submodules", name],
-            { allowNonZeroExit: true, env: noHooksEnv },
+            { allowNonZeroExit: true, env },
           ).pipe(
             // A remote that stops answering should not keep the others from being tried.
             Effect.catchIf(

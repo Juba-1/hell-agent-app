@@ -72,9 +72,11 @@ import { branchNameFromHeadRef } from "./gitRefs.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { decodeUtf16, utf16ReviewDiff } from "./utf16ReviewDiff.ts";
+import * as GitAccountConfig from "./GitAccountConfig.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import { CHECKPOINT_REFS_PREFIX } from "./VcsDriver.ts";
 import {
+  gitConfigEntriesEnv,
   gitConfigEnv,
   serverGitConfigEnv,
   unsetInheritedRepositoryEnv,
@@ -888,8 +890,12 @@ const GIT_FAILURE_REASON_PATTERNS: ReadonlyArray<readonly [RegExp, GitCommandFai
   ],
 ];
 
+const REMOTE_INACCESSIBLE_DETAIL =
+  "Git could not access the remote repository. Check the remote URL and repository permissions on the server.";
+
 // Reasons the user can act on get a sentence in place of the generic detail.
 const GIT_FAILURE_REASON_DETAILS: Partial<Record<GitCommandFailureReason, string>> = {
+  remote_unreachable: REMOTE_INACCESSIBLE_DETAIL,
   push_rejected_by_remote:
     "The remote rejected the push. Push this branch from a terminal to see the server's message.",
   push_rejected_non_fast_forward:
@@ -934,6 +940,18 @@ const GIT_DIAGNOSTIC_LINE_PATTERN = /^(?:fatal|error):|^!\s|^\s+!\s/;
 // SSH credential refusals are unprefixed; Git's later generic error would otherwise misclassify them as unreachable.
 const SSH_TRANSPORT_REFUSAL_PATTERN =
   /Permission denied \((?:publickey|password|keyboard-interactive)|Permission denied, please try again|Host key verification failed/i;
+
+function contactsRemote(args: ReadonlyArray<string>) {
+  let index = 0;
+  while (args[index]?.startsWith("-")) {
+    index += ["-c", "-C", "--git-dir", "--work-tree"].includes(args[index]!) ? 2 : 1;
+  }
+  const command = args[index] ?? "";
+  return (
+    ["push", "fetch", "pull", "ls-remote", "clone", "submodule"].includes(command) ||
+    (command === "remote" && args.includes("--auto"))
+  );
+}
 
 function classifyGitFailure(stderr: string): GitCommandFailureReason | null {
   const diagnostics = stderr
@@ -1120,7 +1138,7 @@ function fetchFailureDetail(stderr: string): string | undefined {
       ),
     )
   ) {
-    return "Git could not access the remote repository. Check the remote URL and repository permissions on the server.";
+    return REMOTE_INACCESSIBLE_DETAIL;
   }
   if (isRefLockFailure(stderr)) {
     return "Git could not update a local reference. Another Git operation or a stale lock may be blocking the fetch; check the repository on the server, then retry.";
@@ -1696,6 +1714,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   // re-read the whole checkout on every poll.
   const failedDriveRefreshes = new Map<string, string>();
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
+  const accountConfig = yield* GitAccountConfig.GitAccountConfig;
   // WSL Git reading an index Git for Windows wrote on a drive mount sees every inode, owner and
   // ctime differ and re-reads every file, which can outlast a status poll.
   const driveMountInfo =
@@ -2041,6 +2060,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ...trace2Monitor.env,
         };
         const serverEnv = { ...baseEnv, ...serverGitConfigEnv(baseEnv, hostPlatform) };
+        if (contactsRemote(input.args)) {
+          Object.assign(
+            serverEnv,
+            gitConfigEntriesEnv(serverEnv, yield* accountConfig.read, hostPlatform),
+          );
+        }
         const limits = yield* hookLimits(input);
         // Git reads these from the environment since 2.31, well before it had configured hooks.
         const env = { ...serverEnv };

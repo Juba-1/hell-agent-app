@@ -84,6 +84,8 @@ export interface SourceControlDriverInstance {
   readonly agentEnvironment?: (
     cwd: string,
   ) => Effect.Effect<Readonly<Record<string, Redacted.Redacted<string>>>>;
+  /** Git config that signs Git in as the account Settings chose for each repository it contacts. */
+  readonly gitConfig?: Effect.Effect<ReadonlyArray<readonly [key: string, value: string]>>;
 }
 
 /** What the server gives every driver. A driver builds anything else it needs itself. */
