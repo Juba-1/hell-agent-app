@@ -3,6 +3,7 @@ import { type M, mSource, msg, plural, part } from "gt-react";
 import {
   selectRetainedTurnFoldAssistantIds,
   selectSupersededTurnFoldUpdateIds,
+  selectSupersededWakeAnswerIds,
   turnItemFoldReplyEntry,
   wakeFoldTargets,
   type TurnFoldReplyEntry,
@@ -891,7 +892,8 @@ function retainedAssistantReplyEntryIds(
     if (
       entry.kind === "message" &&
       entry.projectedItem?.item.type === "assistant_message" &&
-      entry.projectedItem.item.phase === "final_answer"
+      entry.projectedItem.item.phase === "final_answer" &&
+      !isBlankSettledReply(entry.message)
     )
       replyEntryIds.add(entry.id);
 
@@ -1210,6 +1212,7 @@ function timelineEntryToTurnFoldReplyEntry(entry: TimelineEntry): TurnFoldReplyE
       hasAttachments: (entry.message.attachments?.length ?? 0) > 0,
       phase: assistantItem?.phase,
       delivery: assistantItem?.delivery,
+      interrupted: assistantItem?.status === "interrupted",
     };
   }
   if (entry.kind === "work") {
@@ -1232,6 +1235,8 @@ interface TurnGroup {
    * this index into `entries`, so the steer sits between the work it split.
    */
   steerSegments: Array<{ startIndex: number; steer: TimelineEntry }>;
+  /** A steer before the turn's first output starts no segment. */
+  steeredBeforeOutput: boolean;
   /** Each wake run folded into this turn starts at this index into `entries`. */
   wakeSegments: Array<{ startIndex: number; runId: RunId }>;
   /** Every folded wake notice's index into `entries`; one wake run can take several. */
@@ -1260,6 +1265,7 @@ function groupTimelineEntriesByTurn(
     if (runId !== null && !promptIndexByRunId.has(runId)) promptIndexByRunId.set(runId, index);
   }
   const groupsByRunId = new Map<RunId, TurnGroup>();
+  const steeredBeforeOutputRunIds = new Set<RunId>();
   // Key runless responses per prompt to prevent V2 runs unfolding imported turns.
   let runlessKey: RunId | null = null;
   let responseKey: RunId | null = null;
@@ -1326,6 +1332,8 @@ function groupTimelineEntriesByTurn(
           group.steerSegments.pop();
         }
         group.steerSegments.push({ startIndex: group.entries.length, steer: entry });
+      } else if (steerRunId !== null) {
+        steeredBeforeOutputRunIds.add(steerRunId);
       }
       continue;
     }
@@ -1349,6 +1357,7 @@ function groupTimelineEntriesByTurn(
         startBoundary: pendingBoundary?.createdAt ?? null,
         anchorEntryId: pendingBoundary?.anchorEntryId ?? entry.id,
         steerSegments: [],
+        steeredBeforeOutput: steeredBeforeOutputRunIds.has(runId),
         wakeSegments: [],
         wakeNoticeIndexes: new Set(),
       };
@@ -1408,8 +1417,10 @@ function deriveFoldReplies(
     }
     const superseded = foldBackgroundUpdates
       ? selectSupersededTurnFoldUpdateIds(replies)
-      : undefined;
-    for (const id of superseded ?? []) retained.delete(id);
+      : selectSupersededWakeAnswerIds(
+          group.steeredBeforeOutput ? [{ kind: "steer" }, ...replies] : replies,
+        );
+    for (const id of superseded) retained.delete(id);
     for (const id of selectRetainedTurnFoldAssistantIds(replies, undefined, superseded)) {
       retained.add(id);
     }

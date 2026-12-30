@@ -399,7 +399,7 @@ it("folds a stopped run once a newer run has finished after it", () => {
   });
 });
 
-it("folds settled subagent wakes into the response that launched them", () => {
+it.each([undefined, "final_answer"] as const)("folds settled wakes, phase=%s", (phase) => {
   const at = (second: number) => `2026-06-20T00:00:${String(second).padStart(2, "0")}.000Z`;
   const inRun = (run: string, item: OrchestrationV2TurnItem) => ({
     ...item,
@@ -410,6 +410,7 @@ it("folds settled subagent wakes into the response that launched them", () => {
       ...assistantMessage(at(second)),
       ...base(id, at(second), ordinal),
       messageId: MessageId.make(id),
+      ...(phase === undefined ? {} : { phase }),
     });
   const wake = (id: string, run: string, second: number, ordinal: number) =>
     inRun(run, {
@@ -419,10 +420,15 @@ it("folds settled subagent wakes into the response that launched them", () => {
       outcome: "completed",
       summary: "Subagent finished",
     });
-  const feedFor = (intervening: OrchestrationV2TurnItem[] = []) =>
+  const feedFor = (
+    intervening: OrchestrationV2TurnItem[] = [],
+    closing: OrchestrationV2TurnItem[] = [reply("final", "wake-b", 21, 11)],
+    opening: OrchestrationV2TurnItem[] = [],
+  ) =>
     buildThreadFeed(
       [
         userMessage(at(1)),
+        ...opening,
         command(at(2)),
         ...["wake-a", "wake-b"].map((id, index): OrchestrationV2TurnItem => ({
           ...base(`child-${id}`, at(2), index + 2),
@@ -447,7 +453,7 @@ it("folds settled subagent wakes into the response that launched them", () => {
         reply("ack-a", "wake-a", 11, 7),
         ...intervening,
         wake("wake-b", "wake-b", 20, 10),
-        reply("final", "wake-b", 21, 11),
+        ...closing,
       ].map((item, index) => projected(item, index)),
     );
   const feed = feedFor();
@@ -529,6 +535,44 @@ it("folds settled subagent wakes into the response that launched them", () => {
   expect(has(shown(true), "final")).toBe(true);
   for (const hidden of ["ack-a", "watch-notice", "watch-update"]) {
     expect(has(shown(true), hidden)).toBe(false);
+  }
+
+  if (phase === undefined) return;
+  const settledRows = (...input: Parameters<typeof feedFor>) =>
+    deriveThreadFeedPresentation(feedFor(...input), latestRun("completed"), new Set()).map(
+      (entry) => entry.id,
+    );
+  const rollback = {
+    ...reply("rollback", "wake-a", 12, 8),
+    text: "~~~sh\ngit revert HEAD\n~~~",
+  } as OrchestrationV2TurnItem;
+  expect(settledRows([rollback])).toContain("rollback");
+  const steer = (run: string, second: number, ordinal: number) =>
+    inRun(run, {
+      ...userMessage(at(second)),
+      ...base("steer", at(second), ordinal),
+      messageId: MessageId.make("steer"),
+      inputIntent: "steer",
+    });
+  expect(settledRows([steer("wake-a", 12, 8), reply("steered", "wake-a", 13, 9)])).toContain(
+    "steered",
+  );
+  const narration = {
+    ...reply("narration", "wake-a", 13, 9),
+    phase: undefined,
+  } as OrchestrationV2TurnItem;
+  expect(
+    settledRows([steer("wake-a", 12, 8), narration, reply("steered", "wake-a", 14, 9)]),
+  ).toContain("steered");
+  expect(settledRows([], undefined, [steer("run-1", 1, 0)])).toContain("launched");
+  for (const cutOffState of [{ phase: "partial_answer" }, { status: "interrupted" }] as const) {
+    const cutOff = {
+      ...reply("cut-off", "wake-b", 21, 11),
+      ...cutOffState,
+    } as OrchestrationV2TurnItem;
+    expect(
+      settledRows([], [cutOff, steer("wake-b", 22, 12), reply("final", "wake-b", 23, 13)]),
+    ).toContain("ack-a");
   }
 });
 
