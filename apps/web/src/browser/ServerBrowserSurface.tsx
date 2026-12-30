@@ -20,6 +20,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PreviewStreamHostSetup, PreviewViewportSetting } from "@t3tools/contracts/preview";
 import {
   type ClipboardEvent,
+  type CompositionEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -233,6 +234,7 @@ export function ServerBrowserSurface(props: {
   const controlBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const keySentRef = useRef(false);
+  const composingRef = useRef(false);
   const clientRef = useRef<PreviewStreamClient | null>(null);
   const viewportRef = useRef<PreviewStreamViewport | null>(null);
   const sizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -337,8 +339,9 @@ export function ServerBrowserSurface(props: {
     touchRef.current = probeRef.current = lastProbeRef.current = null;
     pressedKeysRef.current.clear();
     keySentRef.current = false;
-    if (inputRef.current) inputRef.current.value = INPUT_SENTINEL;
+    // Blur first: Chromium fires no compositionend once the value is replaced.
     inputRef.current?.blur();
+    if (inputRef.current) inputRef.current.value = INPUT_SENTINEL;
   };
 
   const flushInput = () => {
@@ -442,6 +445,12 @@ export function ServerBrowserSurface(props: {
   };
 
   const focusInput = () => inputRef.current?.focus({ preventScroll: true });
+  // A press can move the page's focus or caret, so the word must end before it.
+  const endComposition = () => {
+    if (!composingRef.current) return;
+    inputRef.current?.blur();
+    focusInput();
+  };
   const focusAuthUsername = useStableCallback((field: HTMLInputElement | null) => {
     if (field && document.activeElement === inputRef.current) {
       field.focus({ preventScroll: true });
@@ -782,6 +791,7 @@ export function ServerBrowserSurface(props: {
         return;
       }
       if (!point) return;
+      endComposition();
       // iOS requires focus during the tap; late probe replies only raise Android's keyboard.
       if (probe?.editable === true) focusInput();
       else if (probe?.editable === false) inputRef.current?.blur();
@@ -821,6 +831,7 @@ export function ServerBrowserSurface(props: {
       });
     };
     if (type === "pointerdown") {
+      endComposition();
       focusInput();
       event.currentTarget.setPointerCapture(pointerId);
       flushInput();
@@ -975,6 +986,13 @@ export function ServerBrowserSurface(props: {
     resetInput(textarea);
   };
 
+  const handleComposition = (event: CompositionEvent<HTMLTextAreaElement>) => {
+    const done = event.type === "compositionend";
+    composingRef.current = !done;
+    send({ type: "composition", text: event.data.replace(/^\u200b/, ""), done });
+    if (done) resetInput(event.currentTarget);
+  };
+
   return (
     <div
       className={cn("relative flex flex-col overflow-hidden", className)}
@@ -1046,11 +1064,8 @@ export function ServerBrowserSurface(props: {
           onKeyDown={(event) => handleKey("down", event)}
           onKeyUp={(event) => handleKey("up", event)}
           onInput={handleInput}
-          onCompositionEnd={(event) => {
-            const text = event.data.replace(/^\u200b/, "");
-            if (text) send({ type: "text", text });
-            resetInput(event.currentTarget);
-          }}
+          onCompositionUpdate={handleComposition}
+          onCompositionEnd={handleComposition}
           onCopy={(event) => handleClipboard(COPY, event)}
           onCut={(event) => handleClipboard(CUT, event)}
           onPaste={(event) => {
