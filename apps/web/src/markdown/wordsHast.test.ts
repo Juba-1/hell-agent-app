@@ -547,6 +547,22 @@ describe("wordsHast", () => {
     expect(wordsHtml("$x^2$", { math: true, extensions: { changeRequest } })).toContain("<svg ");
   });
 
+  // regression: a video lifted out of its `<details>` showed the text after it while collapsed
+  it("plays a forge-relative video inside its disclosure", () => {
+    const video = '<video controls>\n  <source src="/api/attachments/attach_1">\n</video>';
+    const html = wordsHtml(
+      `<details>\n<summary>Replay</summary>\n\nExample: \`</details>\`\n\n${video}\n\nNotes\n\n</details>`,
+      {
+        extensions: {
+          mediaPage: { provider: "gitcafe", url: "https://git.cafe/pingdotgg/t3code/pulls/1" },
+        },
+      },
+    );
+    const disclosure = html.slice(html.indexOf("<details"), html.indexOf("</details>"));
+    expect(disclosure).toContain('<img src="https://git.cafe/api/attachments/attach_1" data-video');
+    expect(disclosure).toContain("Notes");
+  });
+
   it("resolves an issue's GitLab uploads on its project and still typesets its math", () => {
     const upload = `/uploads/${"0".repeat(32)}/shot.png`;
     const html = wordsHtml(`![shot](${upload}) \\(x^2\\)`, {

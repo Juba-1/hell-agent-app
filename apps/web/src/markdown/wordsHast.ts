@@ -1156,6 +1156,22 @@ function transform(node: Root | Element, walk: Walk, inLink: boolean, inCode: bo
       props.src = windowsPath(src) ?? normalizeUri(src);
       // Sanitizing drops the scheme from `src`.
       if (walk.options.extensions.inert && src.startsWith("attachment:")) props.dataLocalSrc = src;
+    } else if (tagName === "video") {
+      const page = walk.options.extensions.changeRequest ?? walk.options.extensions.mediaPage;
+      if (page) {
+        const src =
+          props.src ??
+          child.children.find(
+            (part): part is Element => isElement(part, "source") && Boolean(part.properties.src),
+          )?.properties.src;
+        const url = typeof src === "string" ? resolveChangeRequestMediaUrl(src, page) : src;
+        // Sanitizing drops a `<video>`; the image renderer plays one in place.
+        if (typeof url === "string" && url !== src) {
+          child.tagName = "img";
+          child.properties = { src: normalizeUri(url), dataVideo: true };
+          child.children = [];
+        }
+      }
     } else if (tagName === "code" && isElement(node, "pre")) {
       if (props.dataMeta !== undefined) {
         props.dataCodeMeta = props.dataMeta;
