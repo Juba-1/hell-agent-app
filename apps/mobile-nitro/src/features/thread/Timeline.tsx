@@ -1385,6 +1385,11 @@ function WorkRowDetail(props: {
   const m = useMessages();
   const { threadRef, workspaceRoot } = useActions();
   const theme = useTheme();
+  const fetched = props.fetched ?? AsyncResult.initial();
+  const fetchedItem =
+    AsyncResult.isSuccess(fetched) && fetched.value !== null ? (fetched.value.item ?? null) : null;
+  const shown = fetchedItem ?? row.projectedItem.item;
+  const shownOutput = useMemo(() => turnItemOutputText(shown), [shown]);
   const answer = row.workEntry.questionAnswer;
   if (answer) {
     const questions = userInputRequestQuestions(row.projectedItem.item);
@@ -1413,9 +1418,6 @@ function WorkRowDetail(props: {
       </View>
     );
   }
-  const fetched = props.fetched ?? AsyncResult.initial();
-  const fetchedItem =
-    AsyncResult.isSuccess(fetched) && fetched.value !== null ? (fetched.value.item ?? null) : null;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   if (reasoning) {
     const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
@@ -1446,7 +1448,6 @@ function WorkRowDetail(props: {
     );
   }
   const isRead = toolGroupAction(row.workEntry) === "read";
-  const shown = fetchedItem ?? row.projectedItem.item;
   const call =
     !isRead && shown.type === "command_execution"
       ? toolCallLines({ command: shown.input })
@@ -1465,9 +1466,9 @@ function WorkRowDetail(props: {
       : null;
   const output =
     shown.type === "file_search" || shown.type === "web_search"
-      ? turnItemOutputText(shown)
+      ? shownOutput
       : fetchedItem
-        ? (turnItemOutputText(fetchedItem) ??
+        ? (shownOutput ??
           (fetchedItem.type === "notification"
             ? fetchedItem.summary
             : fullDetail
