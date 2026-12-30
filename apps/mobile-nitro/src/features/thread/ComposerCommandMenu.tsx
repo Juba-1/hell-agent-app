@@ -1,3 +1,4 @@
+import { trailingBoundary } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import {
   composerSearchQuery,
   settleComposerSearch,
@@ -495,7 +496,7 @@ function modelItems(
   }));
 }
 
-function replacementFor(item: CommandItem): string {
+function replacementFor(item: CommandItem, draft: string, rangeEnd: number): string {
   switch (item.type) {
     case "command":
       return item.command === "side" || item.command === "btw" ? `/${item.command} ` : "";
@@ -504,7 +505,7 @@ function replacementFor(item: CommandItem): string {
     case "pull-request":
       return "";
     case "path":
-      return `${serializeComposerFileLink(item.path)} `;
+      return `${serializeComposerFileLink(item.path)}${trailingBoundary(draft, rangeEnd, { code: false })}`;
     case "skill":
       return `$${item.skill.name} `;
     case "provider-slash-command":
@@ -1018,7 +1019,8 @@ function MenuPopover(props: {
       );
       return;
     }
-    props.onEdit(trigger, `${formatComposerContextReference(record)} `);
+    const suffix = trailingBoundary(readComposerDraft(props.draftKey).text, trigger.rangeEnd);
+    props.onEdit(trigger, `${formatComposerContextReference(record)}${suffix}`);
   };
   const select = (item: CommandItem) => {
     switch (item.type) {
@@ -1068,7 +1070,8 @@ function MenuPopover(props: {
       if (props.onEdit(trigger, "")) props.onAddSecret?.();
       return;
     }
-    props.onEdit(trigger, replacementFor(item));
+    const draft = readComposerDraft(props.draftKey).text;
+    props.onEdit(trigger, replacementFor(item, draft, trigger.rangeEnd));
     if (item.type === "model-picker") openModelPicker(props.threadRef);
     if (item.type === "command" && item.command === "clear") {
       setFreshSessionPending(props.draftKey, true);

@@ -9,7 +9,12 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { composerModelMentionsToPlainText } from "../composerModelMentions.ts";
-import { flanksPunctuation, inlineMarkdownUnitMarks, RULE_LINE } from "./richText.ts";
+import {
+  flanksPunctuation,
+  inlineMarkdownClosingDelimiters,
+  inlineMarkdownUnitMarks,
+  RULE_LINE,
+} from "./richText.ts";
 
 export interface ComposerContextReference {
   kind: ComposerContextKind;
@@ -120,6 +125,19 @@ export function leadingBoundary(prompt: string, start: number): "" | " " | "\n" 
   return " ";
 }
 
+export function trailingBoundary(prompt: string, end: number, options?: { code?: boolean }) {
+  const delimiter = prompt[end] ?? "";
+  if (!STYLED_DELIMITER.test(delimiter) || (delimiter === "`" && options?.code === false))
+    return " ";
+  const lineStart = prompt.lastIndexOf("\n", end - 1) + 1;
+  const lineEnd = prompt.indexOf("\n", end);
+  const line = prompt.slice(lineStart, lineEnd === -1 ? undefined : lineEnd);
+  return inlineMarkdownClosingDelimiters(line).has(end - lineStart) &&
+    !isInsideMarkdownCode(prompt, lineStart)
+    ? ""
+    : " ";
+}
+
 export function inlineContextReferenceReplacement(
   prompt: string,
   selection: { start: number; end: number },
@@ -130,7 +148,7 @@ export function inlineContextReferenceReplacement(
   return {
     start,
     end: prompt[end] === " " ? end + 1 : end,
-    text: `${leadingBoundary(prompt, start)}${references.map(formatInlineContextReference).join(" ")} `,
+    text: `${leadingBoundary(prompt, start)}${references.map(formatInlineContextReference).join(" ")}${trailingBoundary(prompt, end)}`,
   };
 }
 

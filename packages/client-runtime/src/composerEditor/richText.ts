@@ -87,7 +87,7 @@ const HTML_OPEN_TAG =
 
 // Pieces keep source offsets, so callers can map parsed text back onto the
 // characters it came from; parsing only drops delimiters.
-function parseInlineMarkdownPieces(text: string, underscores = true): SourcePiece[] {
+function parseInlineMarkdownPieces(text: string, underscores = true, closers?: Set<number>) {
   const literalRuns = underscores ? literalUnderscoreRuns(text) : new Set<number>();
   const root: SourcePiece[] = [];
   const stack: { delimiter: string; mark: RichTextMark; start: number; pieces: SourcePiece[] }[] =
@@ -135,6 +135,7 @@ function parseInlineMarkdownPieces(text: string, underscores = true): SourcePiec
         push(index, open);
         index = open;
       } else if (length === 1) {
+        closers?.add(close);
         push(open, close, ["code"]);
         index = close + 1;
       } else {
@@ -187,6 +188,7 @@ function parseInlineMarkdownPieces(text: string, underscores = true): SourcePiec
         text.startsWith(below.delimiter, index) &&
         below.start + 2 === top.start
       ) {
+        if (flanksPunctuation(after)) closers?.add(index);
         stack.length -= 2;
         stack.push({ delimiter: char, mark: "italic", start: below.start, pieces: [] });
         for (const piece of top.pieces) push(piece.start, piece.end, ["bold", ...piece.marks]);
@@ -207,6 +209,7 @@ function parseInlineMarkdownPieces(text: string, underscores = true): SourcePiec
         text.startsWith(top.delimiter, index) &&
         index + top.delimiter.length <= end
       ) {
+        if (flanksPunctuation(after)) closers?.add(index);
         stack.pop();
         for (const piece of top.pieces) push(piece.start, piece.end, [top.mark, ...piece.marks]);
         index += top.delimiter.length;
@@ -267,4 +270,11 @@ export function inlineMarkdownUnitMarks(text: string): Array<RichTextMark[] | nu
     result.fill(marks, start, end);
   }
   return result;
+}
+
+/** Start offsets of paired closing delimiters in composer `text` that still close after punctuation. */
+export function inlineMarkdownClosingDelimiters(text: string) {
+  const closers = new Set<number>();
+  parseInlineMarkdownPieces(text, false, closers);
+  return closers;
 }
