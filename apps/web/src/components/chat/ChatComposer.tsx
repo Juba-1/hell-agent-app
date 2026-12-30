@@ -3225,7 +3225,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       submitComposerStable(undefined, mode, intent, options);
   }, [submitComposerRef, submitComposerStable]);
   useDictationSubmissionShortcut({
-    enabled: voiceInputActive && !speechInput.preparing,
+    enabled:
+      !hiddenThread &&
+      !backgroundThread &&
+      !isComposerModelPickerOpen &&
+      !speechInput.preparing &&
+      (voiceInputActive ||
+        composerSendState.hasSendableContent ||
+        Boolean(activePendingProgress?.canAdvance)),
     onKeyDown: (event) => {
       const intent = composerSubmissionIntentForKey({
         event,
