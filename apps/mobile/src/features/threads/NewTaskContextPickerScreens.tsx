@@ -19,7 +19,7 @@ import * as Haptics from "expo-haptics";
 import { useNavigation } from "@react-navigation/native";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 
-import { useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactElement, type ReactNode } from "react";
 import { sanitizeNewRefName } from "@t3tools/shared/git";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -512,6 +512,7 @@ export function BranchPickerScreen(props: {
   readonly onLoadMore: () => void;
   readonly selectionDisabled?: boolean;
   readonly onSelect: (branch: VcsRef) => void;
+  readonly header?: ReactElement;
   readonly worktree?: {
     readonly startFromOrigin: boolean;
     readonly onChangeStartFromOrigin: (value: boolean) => void;
@@ -531,11 +532,6 @@ export function BranchPickerScreen(props: {
     compactToolbar: true,
   };
   const searchToolbarInset = useSearchToolbarInset(search);
-  const selectedBranchName =
-    props.selectedBranchName ??
-    props.branches.find((branch) => branch.current)?.name ??
-    props.branches.find((branch) => branch.isDefault)?.name ??
-    null;
   const branchListContentStyle = {
     paddingBottom: searchToolbarInset
       ? searchToolbarInset + 16
@@ -553,7 +549,7 @@ export function BranchPickerScreen(props: {
       isFirst={index === 0}
       isLast={index === props.branches.length - 1}
       onPress={() => props.onSelect(item)}
-      selected={selectedBranchName === item.name}
+      selected={props.selectedBranchName === item.name}
       subtitle={branchBadgeLabel({ branch: item, project: props.project }, m)?.toUpperCase()}
       title={item.name}
     />
@@ -572,7 +568,9 @@ export function BranchPickerScreen(props: {
         value={props.worktree.startFromOrigin}
       />
     </View>
-  ) : null;
+  ) : (
+    (props.header ?? null)
+  );
 
   const branchContent =
     props.branches.length === 0 ? (

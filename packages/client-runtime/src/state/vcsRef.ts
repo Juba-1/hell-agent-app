@@ -25,10 +25,16 @@ export function mergeBranchRefPages(pages: ReadonlyArray<VcsListRefsResult>) {
 
 /**
  * The base a New worktree thread gets without the user picking one. Only a listed ref qualifies:
- * during a clone the status names an unborn HEAD that no ref backs.
+ * during a clone the status names an unborn HEAD that no ref backs. Refs can be paged, so a
+ * configured branch wins without being listed and is checked at creation.
  */
 export function resolveDefaultWorktreeBaseBranch(
   refs: ReadonlyArray<Pick<VcsRef, "name" | "isDefault" | "current">>,
+  configured: string | null = null,
 ): string | null {
-  return (refs.find((ref) => ref.isDefault) ?? refs.find((ref) => ref.current))?.name ?? null;
+  return (
+    configured ??
+    (refs.find((ref) => ref.isDefault) ?? refs.find((ref) => ref.current))?.name ??
+    null
+  );
 }

@@ -147,6 +147,7 @@ export type SettingsLinkScreen =
         | "CloudVoice"
         | "ScheduledTask"
         | "ScheduledTaskBranch"
+        | "WorktreeBranch"
         | "ScheduledTaskThread"
         | "ToolsServer"
         | "McpServer"
