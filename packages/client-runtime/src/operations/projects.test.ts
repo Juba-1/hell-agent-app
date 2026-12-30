@@ -15,6 +15,7 @@ import {
   getCloneDirectoryPath,
   type KnownSourceControlHosts,
   normalizePastedCloneUrl,
+  projectSubdirectory,
   resolveAddProjectEnvironment,
   resolveAddProjectPath,
 } from "./projects.ts";
@@ -410,5 +411,22 @@ describe("resolveAddProjectEnvironment", () => {
     };
     expect(resolveAddProjectEnvironment([offline, connected], offline.environmentId)).toBeNull();
     expect(resolveAddProjectEnvironment([offline, connected], null)).toBe(connected);
+  });
+});
+
+describe("projectSubdirectory", () => {
+  it("finds a nested project's folder", () => {
+    expect(projectSubdirectory("/Users/me/repo/", "/Users/me/repo/apps/web")).toBe("apps/web");
+    expect(projectSubdirectory("/Users/me/repo", "/Users/me/repo")).toBe("");
+    expect(projectSubdirectory("/Users/me/repo", "/Users/me/repo-other/app")).toBe("");
+  });
+
+  it("matches Git's forward-slash Windows root against a backslash project folder, ignoring case", () => {
+    expect(projectSubdirectory("c:/users/me/Repo", "C:\\Users\\me\\repo\\Apps\\Web")).toBe(
+      "Apps/Web",
+    );
+    expect(projectSubdirectory("//server/share/repo", "\\\\server\\share\\repo\\pkg")).toBe("pkg");
+    expect(projectSubdirectory("C:/Users/me/repo", "C:\\Users\\me\\repo")).toBe("");
+    expect(projectSubdirectory("C:/Users/me/repo", "D:\\Users\\me\\repo\\app")).toBe("");
   });
 });
