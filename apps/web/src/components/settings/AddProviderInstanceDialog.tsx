@@ -30,7 +30,7 @@ import {
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 import * as Schema from "effect/Schema";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { AlertTriangleIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
+import { AlertTriangleIcon, CheckIcon, ChevronRightIcon, ExternalLinkIcon, InfoIcon } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
@@ -641,6 +641,22 @@ export function AddProviderInstanceDialog({
                   />
                 ) : null}
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
+                {step === 1 && driver === "claudeAgent" ? (
+                  <div className="px-3 pb-2 sm:px-4">
+                    <Alert variant="info" role="status">
+                      <InfoIcon aria-hidden />
+                      <AlertDescription>
+                        <p className="m-0">
+                          <T>
+                            Claude instances use the same config folder by default and may share a
+                            sign-in. For a separate account, open Advanced and enter a unique path
+                            in Config folder.
+                          </T>
+                        </p>
+                      </AlertDescription>
+                    </Alert>
+                  </div>
+                ) : null}
 
                 {usesChatGpt ? null : (
                   <>

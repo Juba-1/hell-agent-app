@@ -9324,6 +9324,8 @@
   "918e0fc512a9f13b": "Não foi possível enviar entrada ao terminal de login do provedor.",
   "663df6ba60de573b": "Abrir documentação",
   "78a1a02732fc74e8": "Sair",
+  "1c619f12bcd07806": "Por padrão, as instâncias do Claude usam a mesma pasta de configuração e podem compartilhar o login. Para usar uma conta separada, abra “Avançado” e informe um caminho exclusivo em “Pasta de configuração”.",
+  "9774fed74cfda2ab": "Estas instâncias do Claude compartilham a pasta de configuração e a memória automática. Entrar, trocar de conta ou sair pode afetar outras instâncias que usam as mesmas credenciais. No macOS, deixar “Pasta de configuração” em branco pode usar uma entrada das Chaves diferente da usada ao informar explicitamente o caminho padrão. Use uma pasta de configuração exclusiva para cada conta.",
   "cc3ba9e67fbfaf2b": ["Digite o código", " ", { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } }, " ", "no seu navegador."],
   "a11d2816a2b3106c": "Carregando terminal de login…",
   "b2f7638eb3def111": "Se a página final em localhost não carregar, cole a URL completa dela aqui.",

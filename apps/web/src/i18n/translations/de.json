@@ -9610,6 +9610,8 @@
   "918e0fc512a9f13b": "Eingabe konnte nicht an das Anmeldeterminal des Anbieters gesendet werden.",
   "663df6ba60de573b": "Dokumentation öffnen",
   "78a1a02732fc74e8": "Abmelden",
+  "1c619f12bcd07806": "Claude-Instanzen verwenden standardmäßig denselben Konfigurationsordner und können eine Anmeldung teilen. Öffne für ein separates Konto „Erweitert“ und gib unter „Konfigurationsordner“ einen eigenen Pfad ein.",
+  "9774fed74cfda2ab": "Diese Claude-Instanzen teilen einen Konfigurationsordner und Auto-Memory. Anmelden, Kontowechsel und Abmelden können andere Instanzen mit denselben Anmeldedaten betreffen. Unter macOS kann ein leeres Feld „Konfigurationsordner“ einen anderen Schlüsselbundeintrag verwenden als der ausdrücklich eingetragene Standardpfad. Verwende für getrennte Konten jeweils einen eigenen Konfigurationsordner.",
   "cc3ba9e67fbfaf2b": ["Gib den Code", " ", { "t": "code", "i": 1, "c": { "i": 2, "v": "v" } }, " ", "in deinem Browser ein."],
   "a11d2816a2b3106c": "Anmeldeterminal wird geladen…",
   "b2f7638eb3def111": "Falls die abschließende localhost-Seite nicht lädt, füge hier ihre vollständige URL ein.",
