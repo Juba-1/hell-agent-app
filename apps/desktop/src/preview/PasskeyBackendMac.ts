@@ -31,6 +31,15 @@ const toBase64Url = (value: BufferSource) =>
       : new Uint8Array(value),
   ).toString("base64url");
 
+// WebAuthn defaults only an omitted RP ID; electron-webauthn treats falsy create rp.id as
+// missing and rejects empty get rpId as TypeError instead of SecurityError.
+const resolveRpId = (rpId: unknown, origin: string) => {
+  if (rpId === undefined) return { ok: true as const, rpId: new URL(origin).hostname };
+  if (typeof rpId !== "string") return { ok: false as const, error: "TypeError" };
+  if (rpId === "") return { ok: false as const, error: "SecurityError" };
+  return { ok: true as const, rpId };
+};
+
 /** Requires Apple's managed browser entitlement in the signed build. */
 export const macPasskeyBackend: PasskeyBackend = {
   create: async (publicKey, context): Promise<PasskeyCeremonyResult> => {
@@ -38,6 +47,12 @@ export const macPasskeyBackend: PasskeyBackend = {
     const params: unknown = publicKey.pubKeyCredParams;
     if (params !== undefined && !Array.isArray(params))
       return { success: false, error: "TypeError" };
+    const rp: unknown = publicKey.rp;
+    if (typeof rp !== "object" || rp === null || Array.isArray(rp) || isBufferSource(rp)) {
+      return { success: false, error: "TypeError" };
+    }
+    const resolvedRpId = resolveRpId(publicKey.rp.id, context.origin);
+    if (!resolvedRpId.ok) return { success: false, error: resolvedRpId.error };
     const allowsEs256 =
       params === undefined ||
       params.length === 0 ||
@@ -48,7 +63,11 @@ export const macPasskeyBackend: PasskeyBackend = {
     if (!allowsEs256) return { success: false, error: "NotSupportedError" };
     const { webauthn, options } = await nativeOptions(context);
     const result = await webauthn.createCredential(
-      { ...publicKey, pubKeyCredParams: [{ type: "public-key", alg: ES256 }] },
+      {
+        ...publicKey,
+        rp: { ...publicKey.rp, id: resolvedRpId.rpId },
+        pubKeyCredParams: [{ type: "public-key", alg: ES256 }],
+      },
       options,
     );
     if (!result.success) return { success: false, error: result.error };
@@ -67,12 +86,10 @@ export const macPasskeyBackend: PasskeyBackend = {
     };
   },
   get: async (publicKey, context): Promise<PasskeyCeremonyResult> => {
+    const resolvedRpId = resolveRpId(publicKey.rpId, context.origin);
+    if (!resolvedRpId.ok) return { success: false, error: resolvedRpId.error };
     const { webauthn, options } = await nativeOptions(context);
-    // WebAuthn defaults the RP ID to the caller's host; the native layer requires it.
-    const result = await webauthn.getCredential(
-      { ...publicKey, rpId: publicKey.rpId ?? new URL(context.origin).hostname },
-      options,
-    );
+    const result = await webauthn.getCredential({ ...publicKey, rpId: resolvedRpId.rpId }, options);
     if (!result.success) return { success: false, error: result.error };
     // Native allow lists cover only platform passkeys; security-key responses need checking here.
     const allowed = (Array.isArray(publicKey.allowCredentials) ? publicKey.allowCredentials : [])
