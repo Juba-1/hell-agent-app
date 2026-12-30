@@ -514,6 +514,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly attemptId: RunAttemptId;
     readonly rootNodeId: NodeId;
     readonly message?: string;
+    readonly resetAt?: string;
     /** Owner of a native thread that was never released; the next start releases it again. */
     readonly unreleasedProviderThread?: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
@@ -4250,6 +4251,7 @@ export const layer: Layer.Layer<
                 (message) => message.id === run.userMessageId && message.createdBy === "agent",
               )
             ) {
+              captureStartingRun(run);
               admission = yield* launches.acquire(
                 run.providerInstanceId,
                 thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId ?? thread.id,
@@ -4336,6 +4338,21 @@ export const layer: Layer.Layer<
           }
         }).pipe(
           Effect.scoped,
+          Effect.catchTags({
+            DelegateQuotaExceeded: ({ resetAt }) => {
+              if (startingRun?.activeAttemptId == null || startingRun.rootNodeId == null)
+                return Effect.fail(
+                  new ProviderTurnStartRunStateMissingError({ runId: input.runId }),
+                );
+              return service.failStartingRun({
+                threadId: input.threadId,
+                runId: input.runId,
+                attemptId: startingRun.activeAttemptId,
+                rootNodeId: startingRun.rootNodeId,
+                resetAt,
+              });
+            },
+          }),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -4363,10 +4380,18 @@ export const layer: Layer.Layer<
           ),
         ),
     );
-    return ProviderTurnStartServiceV2.of({
+    const service: ProviderTurnStartServiceV2Shape = ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId, message, unreleasedProviderThread }) {
+        function* ({
+          threadId,
+          runId,
+          attemptId,
+          rootNodeId,
+          message,
+          resetAt,
+          unreleasedProviderThread,
+        }) {
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
@@ -4413,7 +4438,13 @@ export const layer: Layer.Layer<
             item: {
               type: "error",
               title: "Turn failed to start",
-              failure: makeProviderFailure({ message: message ?? START_GAVE_UP_MESSAGE }),
+              failure: resetAt
+                ? makeProviderFailure({
+                    class: "usage_limit",
+                    message: `Provider usage limit reached. Try again at ${resetAt}.`,
+                    resetAt,
+                  })
+                : makeProviderFailure({ message: message ?? START_GAVE_UP_MESSAGE }),
             },
           });
         },
@@ -4427,5 +4458,6 @@ export const layer: Layer.Layer<
           ),
       ),
     });
+    return service;
   }),
 );
