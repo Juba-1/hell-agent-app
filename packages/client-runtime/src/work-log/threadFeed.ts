@@ -354,9 +354,24 @@ export interface ThreadFeedLatestRun {
 
 /** Long Android headers can ANR despite one-line display; cap labels only, preserving expanded and copied text. */
 const WORK_LOG_LABEL_MAX_LENGTH = 200;
+// Leaves room for markers and whitespace that the label drops, without scanning a whole thought.
+const THOUGHT_LABEL_SOURCE_MAX_LENGTH = 1_024;
+// Code spans match first so they stay whole. A pair is bold only where neither end can be a power
+// (`x**n+y**m`) or a glob (`src/**`); anything unclear keeps its asterisks.
+const codeOrBoldPattern =
+  /(?<!`)(`+)(?!`)[^]*?(?<!`)\1(?!`)|(?<![\w)\]}*/\\])\*\*(?![\s*/\\.])((?:[^*`\n]|`[^`\n]*`|(?<!\*)\*(?!\*)|(?<=[\w)\]}])\*\*(?=[\w(+-]))+?)(?<![\s*/\\])\*\*(?![\w*/\\(])/g;
 
 function compactWorkEntryText(value: string): string {
   return truncate(value.replace(/\s+/gu, " "), WORK_LOG_LABEL_MAX_LENGTH);
+}
+
+function compactThoughtText(detail = ""): string {
+  const source = detail.slice(0, THOUGHT_LABEL_SOURCE_MAX_LENGTH);
+  return compactWorkEntryText(
+    source.includes("**")
+      ? source.replace(codeOrBoldPattern, (match, _fence, bold?: string) => bold ?? match)
+      : source,
+  );
 }
 
 export function formatLiveThoughtPreview(markdown: string): string {
@@ -377,10 +392,12 @@ export function workEntryRowLabel(
     const heading = getQuestionTextPreview(entry.questionAnswer);
     if (heading) return compactWorkEntryText(heading);
   }
-  if (expanded && entry.itemType === "reasoning")
+  if (entry.itemType === "reasoning") {
+    if (!expanded) return compactThoughtText(entry.detail) || entry.label;
     return entry.toolLifecycleStatus === "inProgress"
       ? resolve(msg("Thinking"))
       : resolve(msg("Thought"));
+  }
   const presentation = resolveWorkEntryToolPresentation(entry, undefined, resolve);
   if (presentation) return presentation.displayName;
   const description = workEntryCommandDescription(entry, resolve);
@@ -1242,7 +1259,7 @@ function singleToolCallLabel(activity: ThreadFeedActivity, expanded: boolean, re
   if (activity.workEntry.itemType === "reasoning")
     return expanded
       ? resolve(msg("Thought"))
-      : compactWorkEntryText(activity.workEntry.detail ?? "") || resolve(msg("Thought"));
+      : compactThoughtText(activity.workEntry.detail) || resolve(msg("Thought"));
   const fileLabel = workEntryFileLabel(activity.workEntry, resolve);
   if (fileLabel) return compactWorkEntryText(fileLabel);
   const presentation = resolveWorkEntryToolPresentation(activity.workEntry, "completed", resolve);
