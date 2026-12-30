@@ -117,7 +117,7 @@ export function repositoryPathFromRemoteUrl(url: string | null): string | null {
   const remote = url?.trim() ?? "";
   const trimmed = /^(?:ssh|git):\/\//iu.test(remote)
     ? remote.split("?", 1)[0]!
-    : /^https?:\/\//iu.test(remote)
+    : /^(?:https?|entire):\/\//iu.test(remote)
       ? remote.split(/[?#]/u, 1)[0]!
       : remote;
   if (trimmed.length === 0) {
@@ -125,7 +125,7 @@ export function repositoryPathFromRemoteUrl(url: string | null): string | null {
   }
 
   const match =
-    /^(?:[^@/:\s]+@[^:/\s]+:\/?|[^@:/\\\s]{2,}:(?!:)\/?|(?:ssh|https?|git):\/\/[^/\s]+\/)((?:[^/\s]+(?: +[^/\s]+)*\/)+[^/\s]+?(?: +[^/\s]+?)*)(?:\.git)?\/?$/iu.exec(
+    /^(?:[^@/:\s]+@[^:/\s]+:\/?|[^@:/\\\s]{2,}:(?!:)\/?|(?:ssh|https?|git|entire):\/\/[^/\s]+\/)((?:[^/\s]+(?: +[^/\s]+)*\/)+[^/\s]+?(?: +[^/\s]+?)*)(?:\.git)?\/?$/iu.exec(
       trimmed,
     );
   const path = match?.[1]?.trim() ?? "";
