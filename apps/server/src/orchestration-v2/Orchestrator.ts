@@ -235,6 +235,11 @@ import {
   isUnreadSteer,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
+import {
+  isAutomaticNotificationPrompt,
+  poolCooldownBackoffUntil,
+  waitsOutPoolCooldown,
+} from "./PoolCooldown.ts";
 import { EventSinkV2, type ReactorEventStream } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
@@ -3267,6 +3272,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : { ...thread, lastResultAt: previous.completedAt };
   });
 
+  // The wake itself stays queued in the database, so a restart resumes it like any queued run.
+  const cooldownWaits = yield* FiberMap.make<ThreadId>();
+  const startQueueAfterCooldown = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    until: DateTime.Utc,
+  ): Effect.fn.Return<void> {
+    const start: Effect.Effect<void> = threadDispatch
+      .withLock(threadId, startNextQueuedRun(threadId))
+      .pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to start a queued run after a pool cooldown", {
+            threadId,
+            cause,
+          }),
+        ),
+      );
+    const waitMs = DateTime.toEpochMillis(until) - DateTime.toEpochMillis(yield* DateTime.now);
+    yield* FiberMap.run(
+      cooldownWaits,
+      threadId,
+      // Started outside this fiber: a renewed wait replaces it.
+      Effect.sleep(waitMs).pipe(Effect.andThen(threadReactions.run(threadId, start))),
+    );
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -3422,6 +3452,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   run.queueHeld !== true &&
                   message !== undefined &&
                   (isBufferedProviderNotification(message) ||
+                    waitsOutPoolCooldown(run, message, failedRun, projection.turnItems) ||
                     (run.freshContext === true &&
                       failedTaskId !== undefined &&
                       message.scheduledTaskId === failedTaskId))
@@ -3441,6 +3472,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })),
         );
         return unheld.length > 0;
+      }
+      if (
+        options?.userStarted !== true &&
+        queuedMessage !== undefined &&
+        isAutomaticNotificationPrompt(queuedMessage)
+      ) {
+        const cooldownUntil = poolCooldownBackoffUntil(
+          failedRun,
+          projection,
+          queuedRun.providerInstanceId,
+          yield* DateTime.now,
+        );
+        if (cooldownUntil !== undefined) {
+          yield* startQueueAfterCooldown(threadId, cooldownUntil);
+          return;
+        }
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
@@ -10322,8 +10369,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       deferred === undefined || command.restartContinuationOfRunId !== undefined
         ? undefined
         : projection.runs.find((run) => run.id === deferred.runId && run.status === "queued");
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
+    const incomingMessage = { ...command, delegatedCompletion };
+    const cooldownUntil =
+      activeRun === undefined &&
+      (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
+      pendingMergeBackTransfers.length === 0 &&
+      isAutomaticNotificationPrompt(incomingMessage)
+        ? poolCooldownBackoffUntil(
+            latestRun,
+            projection,
+            modelSelection.instanceId,
+            yield* DateTime.now,
+          )
+        : undefined;
+    const cooldownRun = cooldownUntil === undefined ? undefined : (latestRun ?? undefined);
+    const queueBehindRun =
+      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? deferredRun ?? cooldownRun;
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
@@ -10332,7 +10394,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
-    const incomingMessage = { ...command, delegatedCompletion };
     // A message that names no model runs on the thread's pick when it starts, not a copy from now.
     const followsThreadSelection =
       command.modelSelection === undefined &&
@@ -10382,6 +10443,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (shouldQueue) {
+      if (cooldownUntil !== undefined) {
+        yield* startQueueAfterCooldown(command.threadId, cooldownUntil);
+      }
       if (pendingMergeBackTransfers.length > 0) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -10556,6 +10620,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         steerFollowUpSource?.status === "cancelled" ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
+          queueBehindRun !== cooldownRun &&
           !skipsInheritedHold &&
           // Send now released this message; the other messages' hold is not its own.
           promotedRun?.queueHeld !== false &&
