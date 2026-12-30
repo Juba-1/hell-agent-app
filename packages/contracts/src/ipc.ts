@@ -4,6 +4,7 @@ import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
 import { SnapShotSource } from "./chatAttachment.ts";
 import { EnvironmentId, PortSchema, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserImportResult,
@@ -1143,6 +1144,19 @@ export type DesktopThreadNotificationEvent =
       >;
     };
 
+export const DesktopProviderAuthCallbackContextSchema = Schema.Struct({
+  environmentId: EnvironmentId,
+  instanceId: ProviderInstanceId,
+  flowId: Schema.NonEmptyString.check(Schema.isMaxLength(128)),
+  returnUrl: Schema.optional(Schema.String.check(Schema.isMaxLength(4_096))),
+});
+export type DesktopProviderAuthCallbackContext =
+  typeof DesktopProviderAuthCallbackContextSchema.Type;
+export type DesktopProviderAuthCallbackDelivery = Pick<
+  DesktopProviderAuthCallbackContext,
+  "environmentId" | "instanceId" | "flowId"
+> & { readonly callbackUrl: string };
+
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
@@ -1260,8 +1274,14 @@ export interface DesktopBridge {
   pickProjectFavicon: (initialPath?: string) => Promise<string | null>;
   pickThemeFiles: () => Promise<readonly PickedThemeFile[] | null>;
   setTheme: (theme: DesktopTheme) => Promise<void>;
-  receiveProviderAuthCallback: (authorizationUrl: string) => Promise<string>;
+  receiveProviderAuthCallback: (
+    authorizationUrl: string,
+    context?: DesktopProviderAuthCallbackContext,
+  ) => Promise<string>;
   cancelProviderAuthCallback: (authorizationUrl: string) => Promise<void>;
+  onProviderAuthCallback?: (
+    listener: (delivery: DesktopProviderAuthCallbackDelivery) => void,
+  ) => () => void;
   startFileDrag: (input: { environmentId: EnvironmentId; path: string }) => Promise<boolean>;
   openExternal: (url: string) => Promise<boolean>;
   /** Reads http(s) media in the main process, outside renderer CORS and CSP; null on network failure. */

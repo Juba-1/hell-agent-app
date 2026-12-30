@@ -1,4 +1,5 @@
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { DesktopProviderAuthCallbackDelivery } from "@t3tools/contracts/ipc";
 import { readCodexAuthDelivery } from "@t3tools/shared/codexAuthHandoff";
 import * as Atom from "effect/reactivity/Atom";
 import { getMessages, msg } from "gt-react";
@@ -8,7 +9,7 @@ import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentPresentations, environmentUnreachableAtom } from "./state/presentation";
 import { serverEnvironment } from "./state/server";
 
-type ProviderAuthDelivery = NonNullable<ReturnType<typeof readCodexAuthDelivery>>;
+type ProviderAuthDelivery = DesktopProviderAuthCallbackDelivery;
 
 /**
  * Remove the code before the router, tracing, or welcome screen sees the incoming address,
@@ -17,6 +18,7 @@ type ProviderAuthDelivery = NonNullable<ReturnType<typeof readCodexAuthDelivery>
  * stores tokens.
  */
 export function startProviderAuthDelivery(): void {
+  window.desktopBridge?.onProviderAuthCallback?.(deliverProviderAuthCallback);
   if (!window.location.hash.startsWith("#codex-auth=")) return;
   const delivery = readCodexAuthDelivery(window.location.href);
   window.history.replaceState(
@@ -26,6 +28,10 @@ export function startProviderAuthDelivery(): void {
   );
   if (!delivery) return;
 
+  deliverProviderAuthCallback(delivery);
+}
+
+function deliverProviderAuthCallback(delivery: ProviderAuthDelivery): void {
   const presentationAtom = environmentPresentations.presentationAtom(delivery.environmentId);
   const unreachableAtom = environmentUnreachableAtom(delivery.environmentId);
   const destinationAtom = Atom.make((get) => {

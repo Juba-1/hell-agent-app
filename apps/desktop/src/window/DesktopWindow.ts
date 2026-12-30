@@ -149,6 +149,7 @@ export class DesktopWindow extends Context.Service<
     readonly createMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
+    readonly navigateMain: (url: string) => Effect.Effect<void, DesktopWindowError>;
     readonly activate: Effect.Effect<void, DesktopWindowError>;
     readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
     readonly showConnectingSplash: Effect.Effect<void>;
@@ -577,7 +578,9 @@ export const make = Effect.gen(function* () {
   const rendererHistory = yield* DesktopRendererHistory.DesktopRendererHistory;
   const backendReadyRef = yield* Ref.make(false);
   let backendHasStarted = false;
+  let hasCreatedMain = false;
   let mainClosedDuringStartup = false;
+  let pendingAppUrl: string | null = null;
   const splashWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
   const runFork = Effect.runForkWith(context);
@@ -585,6 +588,10 @@ export const make = Effect.gen(function* () {
   const runSync = Effect.runSyncWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+  const mainWindowLoaders = new WeakMap<
+    Electron.BrowserWindow,
+    (url: string) => Effect.Effect<void>
+  >();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
   );
@@ -1283,6 +1290,8 @@ export const make = Effect.gen(function* () {
 
     let developmentLoadRetryIndex = 0;
     let developmentLoadRetryFiber: Fiber.Fiber<void, never> | undefined;
+    let rendererRecoveryFiber: Fiber.Fiber<void, never> | undefined;
+    let rendererRecoveryGeneration = 0;
     let rendererRecoveryTimestamps: number[] = [];
     const clearDevelopmentLoadRetry = () => {
       if (developmentLoadRetryFiber === undefined) {
@@ -1292,12 +1301,33 @@ export const make = Effect.gen(function* () {
       developmentLoadRetryFiber = undefined;
       runFork(Fiber.interrupt(retryFiber));
     };
+    const clearRendererRecovery = () => {
+      rendererRecoveryGeneration += 1;
+      if (rendererRecoveryFiber === undefined) {
+        return;
+      }
+      const recoveryFiber = rendererRecoveryFiber;
+      rendererRecoveryFiber = undefined;
+      runFork(Fiber.interrupt(recoveryFiber));
+    };
+    let currentLoadUrl = applicationUrl;
     const loadApplication = () => {
       if (window.isDestroyed()) {
         return;
       }
-      void window.loadURL(applicationUrl).catch(() => undefined);
+      void window.loadURL(currentLoadUrl).catch(() => undefined);
     };
+    const loadWindowUrl = Effect.fn("desktop.window.loadWindowUrl")(function* (url: string) {
+      if (window.isDestroyed()) {
+        return;
+      }
+      clearDevelopmentLoadRetry();
+      developmentLoadRetryIndex = 0;
+      clearRendererRecovery();
+      currentLoadUrl = url;
+      yield* Effect.promise(() => window.loadURL(url));
+    });
+    mainWindowLoaders.set(window, loadWindowUrl);
     const scheduleDevelopmentLoadRetry = () => {
       if (developmentLoadRetryFiber !== undefined || window.isDestroyed()) {
         return undefined;
@@ -1335,8 +1365,25 @@ export const make = Effect.gen(function* () {
         return;
       }
       clearDevelopmentLoadRetry();
+      clearRendererRecovery();
       developmentLoadRetryIndex = 0;
+      currentLoadUrl = applicationUrl;
       if (environment.platform === "darwin") syncMacosWindowButtons(window);
+    });
+    window.webContents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
+      if (!isMainFrame) {
+        return;
+      }
+      if (
+        environment.isDevelopment &&
+        !isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: url,
+        })
+      ) {
+        return;
+      }
+      currentLoadUrl = applicationUrl;
     });
     window.webContents.on(
       "did-fail-load",
@@ -1372,7 +1419,9 @@ export const make = Effect.gen(function* () {
         details.reason === "killed" ||
         details.reason === "abnormal-exit";
 
-      runFork(
+      clearRendererRecovery();
+      const recoveryGeneration = rendererRecoveryGeneration;
+      const recoveryFiber = runFork(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           rendererRecoveryTimestamps = rendererRecoveryTimestamps.filter(
@@ -1400,16 +1449,22 @@ export const make = Effect.gen(function* () {
             recovering: shouldRecover,
             ...(shouldRecover ? { reloadInMs } : {}),
           });
-          if (!shouldRecover) {
+          if (!shouldRecover || recoveryGeneration !== rendererRecoveryGeneration) {
             return;
           }
           rendererRecoveryTimestamps.push(now + reloadInMs);
           yield* Effect.sleep(reloadInMs);
-          if (!window.isDestroyed()) {
+          if (!window.isDestroyed() && recoveryGeneration === rendererRecoveryGeneration) {
+            if (rendererRecoveryFiber === recoveryFiber) {
+              rendererRecoveryFiber = undefined;
+            }
             loadApplication();
           }
         }),
       );
+      if (recoverable && recoveryGeneration === rendererRecoveryGeneration) {
+        rendererRecoveryFiber = recoveryFiber;
+      }
     });
 
     const revealSubscribers: RevealSubscription[] = [(fire) => window.once("ready-to-show", fire)];
@@ -1454,6 +1509,10 @@ export const make = Effect.gen(function* () {
         isDevelopment: environment.isDevelopment,
       },
     );
+    if (pendingAppUrl !== null) {
+      currentLoadUrl = pendingAppUrl;
+      pendingAppUrl = null;
+    }
     loadApplication();
     if (environment.isDevelopment) {
       window.webContents.openDevTools({ mode: "detach" });
@@ -1463,6 +1522,7 @@ export const make = Effect.gen(function* () {
       closeThreadPopouts();
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
+      clearRendererRecovery();
       clearBoundsPersist();
       if (remoteRequestHeaderOwner === window) {
         remoteRequestHeaderOwner = null;
@@ -1477,6 +1537,7 @@ export const make = Effect.gen(function* () {
   const createMain = Effect.gen(function* () {
     const window = yield* createWindow();
     if (Option.isSome(window)) {
+      hasCreatedMain = true;
       mainClosedDuringStartup = false;
       yield* logWindowInfo("main window created");
     }
@@ -1491,6 +1552,46 @@ export const make = Effect.gen(function* () {
     }
     return yield* createMain;
   }).pipe(mainWindowMutex.withPermits(1), Effect.withSpan("desktop.window.ensureMain"));
+
+  const navigateMain = Effect.fn("desktop.window.navigateMain")(function* (url: string) {
+    const followUp = yield* mainWindowMutex.withPermits(1)(
+      Effect.gen(function* () {
+        if (yield* Ref.get(desktopState.quitting)) {
+          pendingAppUrl = null;
+          return Effect.void;
+        }
+        const existing = yield* electronWindow.main;
+        if (Option.isSome(existing)) {
+          pendingAppUrl = null;
+          return Effect.gen(function* () {
+            if (existing.value.isDestroyed()) return;
+            const loadUrl = mainWindowLoaders.get(existing.value);
+            if (loadUrl) {
+              yield* loadUrl(url);
+            } else {
+              yield* Effect.promise(() => existing.value.loadURL(url));
+            }
+            if (!existing.value.isDestroyed()) yield* revealMain(existing.value);
+          });
+        }
+        if (!hasCreatedMain) {
+          pendingAppUrl = url;
+          const splash = yield* Ref.get(splashWindowRef);
+          return Option.isSome(splash) ? electronWindow.reveal(splash.value) : Effect.void;
+        }
+        pendingAppUrl = url;
+        const created = yield* createMain.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              pendingAppUrl = null;
+            }),
+          ),
+        );
+        return Option.isSome(created) ? revealMain(created.value) : Effect.void;
+      }),
+    );
+    yield* followUp;
+  });
 
   const requireWindow = (window: Option.Option<Electron.BrowserWindow>) =>
     Option.match(window, {
@@ -1627,6 +1728,7 @@ export const make = Effect.gen(function* () {
     createMain: createMain.pipe(Effect.flatMap(requireWindow)),
     ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
     revealOrCreateMain,
+    navigateMain,
     prepareCaptureReveal: Effect.gen(function* () {
       const existingWindow = yield* currentMainWindow;
       if (Option.isSome(existingWindow) && !pendingMainReveals.has(existingWindow.value)) {
