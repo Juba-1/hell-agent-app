@@ -4334,6 +4334,76 @@ it.effect("status falls back to the remaining tab when the remembered tab closed
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect("reads and preview_open use the remaining tab when the remembered tab closed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, browser, tabId: remainingTab } = yield* ready;
+      const openSecond = Effect.fnUntraced(function* () {
+        yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        });
+        contexts.at(-1)!.page.emit("close");
+      });
+      const reopen = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { show: false },
+      });
+      const evaluate = broker.invoke<unknown>({
+        scope,
+        operation: "evaluate",
+        input: { expression: "document.title" },
+      });
+
+      // The next action goes to the tab that was just read.
+      yield* openSecond();
+      yield* broker.invoke<PreviewAutomationSnapshot>({ scope, operation: "snapshot", input: {} });
+      expect(contexts[0]!.page.ariaSnapshot).toHaveBeenCalledTimes(1);
+      yield* evaluate;
+
+      yield* openSecond();
+      yield* broker.invoke<unknown>({
+        scope,
+        operation: "waitFor",
+        input: { urlIncludes: "about:" },
+      });
+      yield* evaluate;
+
+      yield* openSecond();
+      expect((yield* reopen).tabId).toBe(remainingTab);
+
+      // An action was meant for the closed page. The preview_open its error asks for reuses the tab.
+      yield* openSecond();
+      const pressed = yield* broker
+        .invoke<void>({ scope, operation: "press", input: { key: "Enter" } })
+        .pipe(Effect.flip);
+      expect(pressed._tag).toBe("PreviewAutomationTabNotFoundError");
+      expect((yield* reopen).tabId).toBe(remainingTab);
+
+      // A tab the user drives can be read, but preview_open must not get stuck on it.
+      const viewer = yield* browser.attachViewer(viewerInput(remainingTab, true));
+      yield* viewer.input({ type: "takeControl" });
+      yield* openSecond();
+      expect((yield* reopen).tabId).not.toBe(remainingTab);
+      contexts.at(-1)!.page.emit("close");
+      yield* broker.invoke<PreviewAutomationSnapshot>({ scope, operation: "snapshot", input: {} });
+      expect((yield* reopen).tabId).not.toBe(remainingTab);
+      contexts.at(-1)!.page.emit("close");
+      yield* viewer.input({ type: "releaseControl" });
+
+      yield* openSecond();
+      const incognito = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { profileId: "incognito", show: false },
+      });
+      expect(incognito.tabId).not.toBe(remainingTab);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "preview_open picks a reported profile by id or name and defaults to the reported one",
   () =>
