@@ -446,6 +446,7 @@ export const defaultWorkspaceModeAtom = Atom.family((environmentId: EnvironmentI
       );
       const modeWhen = (projectHasThreads: boolean) =>
         resolveNewThreadEnvMode({
+          projectId,
           projectSettings,
           workspaceRoot: project?.workspaceRoot ?? null,
           newProjectsRoot: config?.newProjectsRoot,
