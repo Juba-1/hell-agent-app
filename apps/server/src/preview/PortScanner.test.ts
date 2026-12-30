@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -1234,6 +1235,43 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
     const threadB = ThreadId.make("thread-agent-b");
     const cliThread = ThreadId.make("thread-cli");
     const terminalThread = ThreadId.make("thread-terminal");
+    let portReads = 0;
+    let failedRead = 0;
+    let failFdRead = false;
+    let exhaustFdWalk = false;
+    const unreadable = (
+      path: string,
+      tag: "Unknown" | "PermissionDenied" = "Unknown",
+      code?: string,
+    ) =>
+      Effect.fail(
+        PlatformError.systemError({
+          _tag: tag,
+          module: "FileSystem",
+          method: "read",
+          pathOrDescriptor: path,
+          ...(code === undefined ? {} : { cause: Object.assign(new Error(code), { code }) }),
+        }),
+      );
+    let reuseOnSecondRead = false;
+    const readPorts = <A>(output: A, input?: ProcessRunner.ProcessRunInput) => {
+      portReads += 1;
+      if (reuseOnSecondRead && portReads === 2) reused = true;
+      return Effect.yieldNow.pipe(
+        Effect.andThen(
+          input !== undefined && portReads === failedRead
+            ? Effect.fail(
+                new ProcessRunner.ProcessTimeoutError({
+                  command: input.command,
+                  argumentCount: input.args.length,
+                  cwd: undefined,
+                  timeoutMs: 1,
+                }),
+              )
+            : Effect.succeed(output),
+        ),
+      );
+    };
     let reused = false;
     // Ports: 43130 = A87A (shared by threadA, threadB, and unowned PID 4500),
     // 43131 = A87B (agent CLI), 43132 = A87C (terminal).
@@ -1261,8 +1299,17 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
           FileSystem.layerNoop({
             readDirectory: (path) => {
               if (mode !== "linux-proc") return missing.readDirectory(path);
-              if (path === "/proc") return Effect.succeed(Object.keys(procInodesByPid));
+              if (path === "/proc") {
+                // A foreign and an exited process are ordinary, and must not stop the sharing.
+                return readPorts(["77", "78", ...Object.keys(procInodesByPid)]).pipe(Effect.orDie);
+              }
               const match = /^\/proc\/(\d+)\/fd$/.exec(path);
+              if (match?.[1] === "77") return unreadable(path, "PermissionDenied");
+              if (match?.[1] === "78") return unreadable(path, "Unknown", "ESRCH");
+              if (match?.[1] === "4243" && failFdRead && portReads === 2) return unreadable(path);
+              if (match?.[1] === "4242" && exhaustFdWalk && portReads === 2) {
+                return Effect.succeed(Array.from({ length: 50_000 }, (_, fd) => String(fd)));
+              }
               if (match && procInodesByPid[match[1]!]) return Effect.succeed(["3"]);
               return missing.readDirectory(path);
             },
@@ -1287,6 +1334,9 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
               }
               if (path === "/proc/4242/stat") return Effect.succeed("4242 (node) S 1 4242 4242 0");
               if (path === "/proc/4242/cmdline") return Effect.succeed("node\0dev-a.js\0");
+              if (path === "/proc/4243/environ" && portReads === failedRead) {
+                return unreadable(path);
+              }
               if (path === "/proc/4243/environ") {
                 return Effect.succeed(`${PortScanner.AGENT_THREAD_ENV}=${threadB}\0`);
               }
@@ -1318,15 +1368,21 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
                 return processProbeFailure(input);
               }
               if (input.command === "netstat.exe") {
-                return Effect.succeed(
+                if (input.args.includes("tcpv6")) {
+                  return Effect.succeed(
+                    processOutput(
+                      "  TCP    [::1]:43130            [::]:0                 LISTENING       4243\r\n",
+                    ),
+                  );
+                }
+                return readPorts(
                   processOutput(
-                    input.args.includes("tcpv6")
-                      ? "  TCP    [::1]:43130            [::]:0                 LISTENING       4243\r\n"
-                      : "  TCP    127.0.0.1:43130        0.0.0.0:0              LISTENING       4242\r\n" +
-                          "  TCP    0.0.0.0:43130          0.0.0.0:0              LISTENING       4500\r\n" +
-                          "  TCP    127.0.0.1:43131        0.0.0.0:0              LISTENING       4300\r\n" +
-                          "  TCP    127.0.0.1:43132        0.0.0.0:0              LISTENING       4400\r\n",
+                    "  TCP    127.0.0.1:43130        0.0.0.0:0              LISTENING       4242\r\n" +
+                      "  TCP    0.0.0.0:43130          0.0.0.0:0              LISTENING       4500\r\n" +
+                      "  TCP    127.0.0.1:43131        0.0.0.0:0              LISTENING       4300\r\n" +
+                      "  TCP    127.0.0.1:43132        0.0.0.0:0              LISTENING       4400\r\n",
                   ),
+                  input,
                 );
               }
               if (input.command.endsWith("powershell.exe")) {
@@ -1346,7 +1402,7 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
                 );
               }
               if (isLsofProbe(input)) {
-                return Effect.succeed(
+                return readPorts(
                   processOutput(
                     "p4242\ncnode\nn127.0.0.1:43130\n" +
                       "p4243\ncnode\nn[::1]:43130\n" +
@@ -1354,6 +1410,7 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
                       "p4300\ncclaude\nn127.0.0.1:43131\n" +
                       "p4400\ncvite\nn127.0.0.1:43132\n",
                   ),
+                  input,
                 );
               }
               return Effect.succeed(
@@ -1406,6 +1463,73 @@ effectIt.effect.each(["linux-proc", "linux-lsof", "darwin", "win32"] as const)(
       reused = true;
       expect(yield* scanner.hasAgentServerForThreads(new Set([threadA]))).toBe(false);
       expect(yield* scanner.hasAgentServerForThreads(new Set([threadB]))).toBe(true);
+
+      // Threads that start together share a scan begun after they asked, not one each.
+      const together = Effect.gen(function* () {
+        portReads = 0;
+        reused = false;
+        // Only the first scan sees thread A's server, so its result cannot pass for the second's.
+        reuseOnSecondRead = true;
+        const first = yield* Effect.forkChild(
+          scanner.hasAgentServerForThreads(new Set([threadA])),
+          { startImmediately: true },
+        );
+        const abandoned = yield* Effect.forkChild(
+          scanner.hasAgentServerForThreads(new Set([threadA])),
+          { startImmediately: true },
+        );
+        const waiting = yield* Effect.forEach([threadB, threadA, threadB, threadA], (threadId) =>
+          Effect.forkChild(scanner.hasAgentServerForThreads(new Set([threadId])), {
+            startImmediately: true,
+          }),
+        );
+        yield* Fiber.interrupt(abandoned);
+        return [yield* Fiber.join(first), ...(yield* Effect.forEach(waiting, Fiber.join))];
+      });
+      expect(yield* together).toEqual([true, true, false, true, false]);
+      expect(portReads).toBe(2);
+      // Shared scans still apply each caller's session/load scope after unretained caches clear.
+      portReads = 0;
+      reused = false;
+      reuseOnSecondRead = false;
+      const scopedFirst = yield* Effect.forkChild(
+        scanner.hasAgentServerForThreads(new Set([threadB])),
+        { startImmediately: true },
+      );
+      const scopedWaiting = yield* Effect.forEach(
+        [
+          { sessionId: "session-a" },
+          { sessionId: "session-b" },
+          { sessionId: "session-a", loadId: "load-1" },
+          { sessionId: "session-a", loadId: "load-2" },
+        ],
+        (scope) =>
+          Effect.forkChild(scanner.hasAgentServerForThreads(new Set([threadA]), scope), {
+            startImmediately: true,
+          }),
+      );
+      expect([
+        yield* Fiber.join(scopedFirst),
+        ...(yield* Effect.forEach(scopedWaiting, Fiber.join)),
+      ]).toEqual([true, true, false, true, false]);
+      expect(portReads).toBe(2);
+      // A failed scan answers only the caller that ran it; the others still find their server.
+      failedRead = 2;
+      expect(yield* together).toEqual([true, false, false, true, false]);
+      expect(portReads).toBe(3);
+      if (mode === "linux-proc") {
+        failedRead = 0;
+        failFdRead = true;
+        expect(yield* together).toEqual([true, false, false, true, false]);
+        expect(portReads).toBe(3);
+        failFdRead = false;
+        exhaustFdWalk = true;
+        // The first walk cut short looks for lsof, which is not installed; later ones keep their part.
+        portReads = 1;
+        yield* scanner.hasAgentServerForThreads(new Set([threadB]));
+        expect(yield* together).toEqual([true, false, false, true, false]);
+        expect(portReads).toBe(3);
+      }
     }).pipe(
       Effect.scoped,
       Effect.provide(layer),
@@ -1426,6 +1550,7 @@ effectIt.effect("finds an agent's macOS server whose process.title hides its env
     { pid: 4500, parent: 1, group: 4400, command: "node next dev", environment: marker },
     { pid: 4600, parent: 4500, group: 4400, command: "next-server (v16.4.6)", environment: "" },
   ];
+  let tableReads = 0;
   const layer = layerScanner.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -1433,7 +1558,13 @@ effectIt.effect("finds an agent's macOS server whose process.title hides its env
         Layer.succeed(ProcessRunner.ProcessRunner, {
           run: (input) => {
             if (isLsofProbe(input)) {
-              return Effect.succeed(processOutput("p4600\ncnode\nn127.0.0.1:47101\n"));
+              return Effect.as(Effect.yieldNow, processOutput("p4600\ncnode\nn127.0.0.1:47101\n"));
+            }
+            if (input.args.includes("-A") && ++tableReads === 2) {
+              return Effect.succeed({
+                ...processOutput(""),
+                code: ChildProcessSpawner.ExitCode(1),
+              });
             }
             const pidsAt = input.args.indexOf("-p");
             const pids = pidsAt === -1 ? null : input.args[pidsAt + 1]!.split(",").map(Number);
@@ -1469,7 +1600,14 @@ effectIt.effect("finds an agent's macOS server whose process.title hides its env
   return Effect.gen(function* () {
     const scanner = yield* PortScanner.PortDiscovery;
     // Without this the idle release closes the session and kills the server with it.
-    expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
+    // The second scan cannot read the process table, so it answers only the caller that ran it.
+    const answers = yield* Effect.forEach(
+      Array.from({ length: 4 }),
+      () => scanner.hasAgentServerForThreads(new Set([thread])),
+      { concurrency: "unbounded" },
+    );
+    expect(answers).toEqual([true, false, true, true]);
+    expect(tableReads).toBe(3);
   }).pipe(Effect.provide(layer), Effect.provideService(MacProcessEnvironment.NativeBinding, null));
 });
 
