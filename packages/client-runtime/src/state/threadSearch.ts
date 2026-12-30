@@ -205,20 +205,22 @@ export function filterWithoutMovedCopies<T extends MovableThread>(
 
 /**
  * Filters a thread list to top-level searchable conversations: excludes archived
- * threads, subagents, remote delegates (`delegatedFrom`), side chats, workflow
- * steps, and departed handoff copies.
+ * threads, subagents, unpinned remote delegates (`delegatedFrom`), side chats,
+ * workflow steps, and departed handoff copies. A pinned delegate has its own row,
+ * so search finds it too.
  */
 export function filterSearchableThreads<
   T extends MovableThread &
     Pick<EnvironmentThreadShell, "archivedAt" | "lineage"> & {
       readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"] | undefined;
+      readonly pinnedAt?: EnvironmentThreadShell["pinnedAt"] | undefined;
     },
 >(threads: ReadonlyArray<T>): T[] {
   return filterWithoutMovedCopies(
     threads,
     (thread) =>
       thread.archivedAt === null &&
-      thread.delegatedFrom == null &&
+      (thread.delegatedFrom == null || thread.pinnedAt != null) &&
       isListedThreadLineage(thread.lineage),
   );
 }
