@@ -1,3 +1,4 @@
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestratorMcpFailure,
@@ -32,6 +33,8 @@ import {
   unavailable,
   validateThreadWaitTimeoutMs,
 } from "../mcp/threadAccess.ts";
+import * as SpawnGroup from "../mcp/spawnGroup.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -186,6 +189,7 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     params: unknown,
     questionCursor?: string,
+    reservation?: SpawnGroup.Reservation,
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -212,15 +216,39 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    return yield* peers.call({
+    const send = (
+      launchGroup?: ThreadGroup,
+      onLaunchGroupResult?: (joined: boolean | "unknown") => void,
+    ) =>
+      peers.call({
+        environmentId,
+        tool: toolName,
+        launchGroup,
+        onLaunchGroupResult,
+        questionCursor,
+        arguments: args,
+        limits,
+        ...(sender === undefined ? {} : { sender }),
+        success: success as Schema.Decoder<A>,
+      });
+    if (!reservation || !caller || args.delegatedFrom || args.workflowRun) return yield* send();
+    return yield* SpawnGroup.launchLinked(
+      scope,
+      threads,
+      caller,
+      reservation,
       environmentId,
-      tool: toolName,
-      questionCursor,
-      arguments: args,
-      limits,
-      ...(sender === undefined ? {} : { sender }),
-      success: success as Schema.Decoder<A>,
-    });
+      send,
+      (threadId, group) =>
+        peers.call({
+          environmentId,
+          limits,
+          ...(sender ? { sender } : {}),
+          tool: "t3_thread_group",
+          arguments: { threadId, action: "group", group },
+          success: ThreadToolkit.tools.t3_thread_group.successSchema,
+        }),
+    );
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>
@@ -286,8 +314,18 @@ const make = Effect.gen(function* () {
   const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
     const forwardTool = (
       args: unknown,
+      reservation?: SpawnGroup.Reservation,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> =>
-      forward(scope, tool.name, tool.parametersSchema, tool.successSchema, environmentId, args);
+      forward(
+        scope,
+        tool.name,
+        tool.parametersSchema,
+        tool.successSchema,
+        environmentId,
+        args,
+        undefined,
+        reservation,
+      );
     const newest = newestPage(tool.name, params);
     const forwarded: Effect.Effect<
       Tool.Success<typeof tool>,
@@ -301,9 +339,13 @@ const make = Effect.gen(function* () {
             }),
           ),
         ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
-      : newest === undefined
-        ? forwardTool(params)
-        : readNewestOrRetry(forwardTool, newest, params);
+      : tool.name === "t3_thread_launch" && scope.threadGroups && scope.thread
+        ? SpawnGroup.withReservedGroup(scope.thread.threadId, (reservation) =>
+            forwardTool(params, reservation),
+          )
+        : newest === undefined
+          ? forwardTool(params)
+          : readNewestOrRetry(forwardTool, newest, params);
     return Effect.andThen(requireEnabled, forwarded);
   };
 

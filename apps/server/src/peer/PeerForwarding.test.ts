@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import {
+  CommandId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -23,11 +24,13 @@ import { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { SourceControlCloneRepositoryInput } from "@t3tools/contracts/sourceControl";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -44,6 +47,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as SpawnGroup from "../mcp/spawnGroup.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -121,6 +125,7 @@ const layerOrchestrationCore = (name: string) => {
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
+      threadGroupsEnabled: true,
       continuationRequests: Layer.succeed(
         ProviderContinuationRequests.ProviderContinuationRequests,
         { offer: () => Effect.void, take: Effect.never },
@@ -313,6 +318,7 @@ const wrapBoxLaunches = (seen: Ref.Ref<Seen>) =>
                   }),
                   projectId: input.projectId,
                   title: input.title,
+                  group: input.group ?? null,
                   modelSelection: input.modelSelection ?? {
                     instanceId: ProviderInstanceId.make("codex"),
                     model: "gpt-5.4",
@@ -569,7 +575,7 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(seedLaptopThreads),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.succeedContext(linking)),
-    Layer.provide(layerLaptopCore),
+    Layer.provideMerge(layerLaptopCore),
     Layer.provide(
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-forwarding-laptop-" }).pipe(
         Layer.provide(NodeServices.layer),
@@ -592,6 +598,7 @@ const makeLaptop = Effect.gen(function* () {
       providerInstanceId: ProviderInstanceId.make("codex"),
     },
     client: undefined,
+    threadGroups: true,
     capabilities,
     issuedAt: 1,
   });
@@ -625,6 +632,7 @@ const makeLaptop = Effect.gen(function* () {
       Effect.provideService(McpSchema.McpServerClient, mcpClient),
     );
   return {
+    threads: Context.get(here, ThreadManagement.ThreadManagementService),
     links: Context.get(linking, PeerLinks.PeerLinks),
     peers: Context.get(linking, PeerMcpClient.PeerMcpClient),
     call,
@@ -905,6 +913,7 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
           ...args,
         });
 
+      yield* b.settings.updateSettings({ threadGroupsEnabled: true });
       const first = yield* launch("thread:laptop-plan");
       expect(first.isError).toBe(false);
       expect(first.structuredContent).toMatchObject({
@@ -916,6 +925,10 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       // The thread there runs with the caller's own modes here, below the
       // link's full access, and a retry asks for the same thread.
       expect(launched).toMatchObject({ runtimeMode: "full-access", interactionMode: "plan" });
+      expect(launched?.group?.name).toBe("thread:laptop-plan");
+      expect((yield* a.threads.getThreadShell(ThreadId.make("thread:laptop-plan")))?.group).toEqual(
+        launched?.group,
+      );
       expect(relaunched?.threadId).toBe(launched?.threadId);
       expect(retried.structuredContent).toEqual(first.structuredContent);
       expect(first.structuredContent).not.toHaveProperty("next");
@@ -934,6 +947,61 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(failureOf(withUpload)).toMatchObject({ code: "invalid_request" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
       expect((yield* Ref.get(seen)).launches).toHaveLength(2);
+
+      // A launch here that starts and ends while the linked one is prepared shares its group.
+      const prepared = yield* Deferred.make<void>();
+      const localDone = yield* Deferred.make<void>();
+      const linkOf = a.links.get;
+      using _get = vi
+        .spyOn(a.links, "get")
+        .mockImplementationOnce((environmentId) =>
+          Deferred.succeed(prepared, undefined).pipe(
+            Effect.andThen(Deferred.await(localDone)),
+            Effect.andThen(linkOf(environmentId)),
+          ),
+        );
+      const linked = yield* launch("thread:laptop-other", { runtimeMode: "full-access" }).pipe(
+        Effect.forkChild,
+      );
+      yield* Deferred.await(prepared);
+      const parent = (yield* a.threads.getThreadShell(ThreadId.make("thread:laptop-other")))!;
+      const localWorker = ThreadId.make("thread:laptop-local-worker");
+      yield* SpawnGroup.besideLinkedLaunches(
+        parent.id,
+        a.threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("local-worker"),
+          threadId: localWorker,
+          projectId: parent.projectId,
+          title: "Local worker",
+          modelSelection: parent.modelSelection,
+          runtimeMode: parent.runtimeMode,
+          interactionMode: parent.interactionMode,
+          branch: null,
+          worktreePath: null,
+          launchedFrom: { threadId: parent.id },
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+        (result) =>
+          result.storedEvents
+            .map(({ event }) => event)
+            .find((event) => event.type === "thread.created")?.payload.group,
+      );
+      const localGroup = (yield* a.threads.getThreadShell(localWorker))?.group;
+      expect(localGroup).toBeDefined();
+      yield* Deferred.succeed(localDone, undefined);
+      expect((yield* Fiber.join(linked)).isError).toBe(false);
+      expect((yield* Ref.get(seen)).launches[2]?.group).toEqual(localGroup);
+      expect((yield* a.threads.getThreadShell(parent.id))?.group).toEqual(localGroup);
+
+      yield* b.settings.updateSettings({ threadGroupsEnabled: false });
+      yield* launch("thread:laptop-full", { clientRequestId: "groups-off" });
+      expect((yield* Ref.get(seen)).launches[3]).toBeDefined();
+      expect((yield* Ref.get(seen)).launches[3]?.group).toBeUndefined();
+      expect(
+        (yield* a.threads.getThreadShell(ThreadId.make("thread:laptop-full")))?.group ?? null,
+      ).toBeNull();
 
       // An outside client here has no thread to wake, so it is told how to follow the run there.
       const outside = yield* a.callAsClient(
