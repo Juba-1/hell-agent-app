@@ -3073,10 +3073,12 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             ),
         });
         const resolveCursorSkillText = Effect.fn("CursorAdapter.resolveCursorSkillText")(function* (
-          rawText: string,
+          message: ProviderAdapter.ProviderAdapterTurnMessage,
           cwd: string | undefined,
           inlineContextLength = 0,
         ) {
+          const rawText = message.text;
+          if (message.agentRelayed === true) return rawText;
           // Mentions in inline handoff history are history, not this turn's skill.
           const ownText = rawText.slice(inlineContextLength);
           if (!hasCursorSkillMention(ownText) && cursorSlashSkillNames(ownText).size === 0)
@@ -3118,7 +3120,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           const newText = t3OrchestrationPrompt({
             prompt: yield* providerMessageTextWithAttachmentPaths({
               text: yield* resolveCursorSkillText(
-                rawText,
+                turnInput.message,
                 turnInput.runtimePolicy.cwd ?? undefined,
                 turnInput.inlineContextLength,
               ),
@@ -3751,7 +3753,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               // The live run already has the runtime instructions from startTurn.
               const text = yield* providerMessageTextWithAttachmentPaths({
                 text: yield* resolveCursorSkillText(
-                  turnInput.message.text,
+                  turnInput.message,
                   context.input.runtimePolicy.cwd ?? undefined,
                 ),
                 attachments: turnInput.message.attachments,

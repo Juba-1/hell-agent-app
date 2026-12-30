@@ -18,6 +18,7 @@ import {
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isDeliveredProviderTurn,
+  isAgentRelayedPrompt,
   parseGoalCommand,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
@@ -103,6 +104,8 @@ import {
   deliverContextHandoffs,
   groupedCommandName,
   isSlashCommandMessage,
+  runOpensThread,
+  slashCommandMessageIdsOf,
   scheduledResponseContext,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
@@ -1293,9 +1296,7 @@ export const layer: Layer.Layer<
         if (isDeliveredProviderTurn(turn)) deliveredAttemptIds.add(turn.runAttemptId);
         if (turn.contextDeferred === true) deferredAttemptIds.add(turn.runAttemptId);
       }
-      const commandMessageIds = new Set(
-        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
-      );
+      const commandMessageIds = new Set(slashCommandMessageIdsOf(projection));
       if (deferredAttemptIds.size > 0) {
         for (const source of projection.runs) {
           if (deferredAttemptIds.has(source.activeAttemptId))
@@ -2103,6 +2104,9 @@ export const layer: Layer.Layer<
         if (!settled.committed) return EARLIER_TURN_ENDED;
         return CUT_TURN_SETTLED;
       }
+      const followUp = resumeSource ?? run;
+      const opensThread = runOpensThread(followUp, projection.attempts);
+      const agentRelayed = isAgentRelayedPrompt(providerMessage, opensThread);
       const preparedCompaction =
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
@@ -2135,7 +2139,7 @@ export const layer: Layer.Layer<
           blocked: session.preparedCompactionBlocked?.(providerThread) ?? Effect.succeed(false),
           message: isCompactionCommandMessage(providerMessage)
             ? "compaction"
-            : isSlashCommandMessage(providerMessage)
+            : isSlashCommandMessage(providerMessage, opensThread)
               ? "other_slash"
               : "normal",
           run,
@@ -2168,18 +2172,12 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const slashCommand = isSlashCommandMessage(providerMessage);
+      const slashCommand = isSlashCommandMessage(providerMessage, opensThread);
       const goalDriver =
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
-      const followUp = resumeSource ?? run;
-      const opensThread =
-        followUp.ordinal === 1 &&
-        !projection.attempts.some(
-          (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
-        );
       const promptMessage = withMessageReferences(providerMessage, session, opensThread);
       // Keep the item ID in the handoff so the next turn knows the retry delivered it.
       const historyWithPromptReference = (
@@ -2199,6 +2197,7 @@ export const layer: Layer.Layer<
         attempts: projection.attempts,
         providerMessage: promptMessage,
         manualResume,
+        opensThread,
         session,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
@@ -2227,7 +2226,7 @@ export const layer: Layer.Layer<
         reply.scheduledTaskId === undefined &&
         reply.notification === undefined &&
         !reply.context?.records.some((record) => record.kind === "response") &&
-        !isSlashCommandMessage(reply);
+        !isSlashCommandMessage(reply, false);
       let scheduledContext = "";
       // An answered question continued a scheduled session, whose reply the conversation never saw.
       const continuedScheduledSession = (continued: typeof run) => {
@@ -3820,6 +3819,7 @@ export const layer: Layer.Layer<
           // joined steer, context) needs the full prompt.
           const commandName =
             prompted &&
+            !agentRelayed &&
             !turnInput.resume &&
             !compact &&
             turnInput.message.attachments.length === 0 &&
@@ -4095,6 +4095,7 @@ export const layer: Layer.Layer<
               providerMessage,
               promptText: userText,
               attachments: promptAttachments,
+              agentRelayed,
               session,
             }).pipe(
               Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore),
@@ -4178,6 +4179,7 @@ export const layer: Layer.Layer<
           ...(message.senderThreadId === undefined
             ? {}
             : { senderThreadId: message.senderThreadId }),
+          ...(agentRelayed ? { agentRelayed: true } : {}),
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,

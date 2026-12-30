@@ -24,6 +24,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  isAgentRelayedPrompt,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationV2SearchThreadInput,
   type OrchestrationV2SearchThreadResult,
@@ -15191,6 +15192,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
+    const agentRelayed = isAgentRelayedPrompt(queuedMessage, false);
     const isCommand = goalCommand !== null || isSlashCommand(queuedMessage);
     // Only the session that asked knows what the answer is about, so on another session it waits
     // for its own turn, like a command.
@@ -15201,7 +15203,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       target.providerThreadId !== askingSession.id;
     // The agent would decline this steer and queue it again, so it runs next like a command.
     const needsOwnTurn =
-      !isCommand && target !== undefined && isLiveRun(target)
+      !isCommand && !agentRelayed && target !== undefined && isLiveRun(target)
         ? yield* providerAdapters.get(target.providerInstanceId).pipe(
             Effect.flatMap(
               (adapter) =>

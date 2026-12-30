@@ -277,6 +277,7 @@ export const make = (input: {
             model: turn.modelSelection.model,
             cwd: turn.runtimePolicy.cwd,
             providerThreadId: turn.providerThread.id,
+            agentRelayed: turn.message.agentRelayed === true,
             pendingBackgroundTaskIds: (turn.providerThread.pendingBackgroundTasks ?? []).map(
               (task) => task.taskId,
             ),
@@ -307,6 +308,7 @@ export const make = (input: {
               text: steer.message.text,
               requeuedIfUnread: steer.requeuedIfUnread === true,
               delegatedCompletion: steer.message.delegatedCompletion !== undefined,
+              agentRelayed: steer.message.agentRelayed === true,
               raw: steer,
             })
             .pipe(Effect.asVoid),
