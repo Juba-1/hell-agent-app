@@ -6152,6 +6152,32 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("a wake limit replayed after its reset says when it was hit", () =>
+    Effect.gen(function* () {
+      const hitAt = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(hitAt, { seconds: 1 }));
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      const { harness, thread } = yield* openResumed([
+        execStart(),
+        execFail({
+          type: "provider.unknown",
+          message: `You've hit your session limit · Resets at ${resetAt}`,
+        }),
+        modelSel(SESSION, "buffered"),
+      ]).pipe(offerLayer((r) => Effect.sync(() => void offers.push(r))));
+      yield* harness.awaitEventOf(
+        "provider_thread.updated",
+        (e) => e.providerThread.nativeMetadata?.modelSelection?.model === "opencode/buffered",
+      );
+      yield* TestClock.adjust("2 seconds");
+      const terminal = yield* (yield* startContinuation(thread, offers[0]!)).awaitTerminal();
+      if (terminal.status !== "failed") return assert.fail(terminal.status);
+      assert.equal(terminal.failure.class, "usage_limit");
+      assert.equal(terminal.failure.resetAt, resetAt);
+      assert.deepEqual(terminal.failedAt, hitAt);
+    }),
+  );
+
   it.effect("shows external prompts sent while a continuation was pending", () =>
     Effect.gen(function* () {
       const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
