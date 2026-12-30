@@ -1054,11 +1054,7 @@ export function ServerSettingsScreen() {
               <GroupedSection
                 footer={
                   managed("fastWorktreeCheckout") ??
-                  m(
-                    msg(
-                      "Speed up new worktrees by caching on macOS or preparing them while you type.",
-                    ),
-                  )
+                  m(msg("Cache worktrees on macOS and Linux or prepare them as you type."))
                 }
               >
                 <SettingSwitch
