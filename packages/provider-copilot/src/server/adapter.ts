@@ -112,6 +112,8 @@ const INTERRUPT_TIMEOUT_MS = 10_000;
 const TEXT_FLUSH_INTERVAL = "50 millis";
 // The SDK reports a dead runtime only to requests, so running work needs one to notice.
 const LIVENESS_INTERVAL = "4 seconds";
+// A stalled open may never end, and must not keep the thread from opening again.
+const ABANDONED_OPEN_TIMEOUT = "5 seconds";
 // An error usually ends the turn, but Copilot retries some and keeps working.
 const ERROR_SETTLE_DELAY = "5 seconds";
 const COMPANY_RULES_TIMEOUT = "3 seconds";
@@ -144,6 +146,14 @@ type RequestItem =
     >
   | { readonly type: "proposed_plan"; readonly markdown: string };
 
+/** Create and resume hold the turn permit while the SDK can wait for a human. */
+interface SessionStartup {
+  readonly permit: Semaphore.Semaphore;
+  readonly answers: Array<Promise<unknown>>;
+  active: boolean;
+  cancelled: boolean;
+}
+
 /** A callback Copilot waits on until the user, or the end of the turn, answers it. */
 interface CopilotRequest {
   readonly nativeRequestId: string;
@@ -161,6 +171,7 @@ interface CopilotRequest {
 }
 
 interface PendingRequest {
+  readonly startup: SessionStartup | undefined;
   readonly request: CopilotRequest;
   readonly lane: CopilotLane;
   readonly agent: CopilotSubagent | undefined;
@@ -705,6 +716,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         Queue.offer(events, event).pipe(Effect.asVoid);
       const projection = makeCopilotProjection({ idAllocator, emit });
       const threads = new Map<string, ThreadState>();
+      // A stopped open can outlive unloadThread. The SDK detaches by id, even on retry.
+      const abandoned = new Map<string, Promise<boolean>>();
       const pendingRequests = new Map<string, PendingRequest>();
       const inputs = yield* Queue.unbounded<RuntimeInput>();
       // Held while an input is handled or a turn changes, so their events never interleave.
@@ -1063,22 +1076,26 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           .pipe(Effect.delay(delay), Effect.forkIn(scope), Effect.asVoid);
 
       const openRequest = Effect.fnUntraced(function* (
-        lane: CopilotLane,
-        startedAt: DateTime.Utc,
+        state: ThreadState,
         request: CopilotRequest,
-        agent?: CopilotSubagent,
+        {
+          lane: turnLane,
+          agent,
+          startup,
+        }: Partial<Pick<PendingRequest, "lane" | "agent" | "startup">>,
       ) {
         const { item } = request;
         if (item.type === "proposed_plan") {
+          if (!turnLane) return request.cancel();
           const planId = yield* idAllocator.allocate.plan({
-            threadId: lane.threadId,
-            ...(lane.runId === null ? {} : { runId: lane.runId }),
+            threadId: turnLane.threadId,
+            ...(turnLane.runId === null ? {} : { runId: turnLane.runId }),
             driver: COPILOT_PROVIDER,
           });
           yield* projection.emitPlan(
-            lane,
+            turnLane,
             request.nativeRequestId,
-            startedAt,
+            state.turn?.startedAt ?? (yield* DateTime.now),
             { kind: "proposed_plan", markdown: item.markdown },
             planId,
           );
@@ -1088,10 +1105,21 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         const now = yield* DateTime.now;
         const requestId = yield* idAllocator.allocate.runtimeRequest({
           driver: COPILOT_PROVIDER,
-          ...(lane.providerTurnId === null ? {} : { providerTurnId: lane.providerTurnId }),
+          ...(turnLane?.providerTurnId == null ? {} : { providerTurnId: turnLane.providerTurnId }),
           nativeRequestId: request.nativeRequestId,
         });
         const nodeId = idAllocator.derive.approvalNode({ requestId });
+        const lane =
+          turnLane ??
+          makeLane({
+            key: request.nativeRequestId,
+            threadId: state.appThreadId,
+            runId: null,
+            rootNodeId: nodeId,
+            providerThreadId: state.providerThread.id,
+            providerTurnId: null,
+            ordinalBase: 0,
+          });
         const questions = item.type === "user_input_request";
         const runtimeRequest: OrchestrationV2RuntimeRequest = {
           id: requestId,
@@ -1117,7 +1145,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           providerTurnId: lane.providerTurnId,
           nativeItemRef: nativeRef(request.nativeRequestId),
           parentItemId: null,
-          ordinal: laneOrdinal(lane, `request:${request.nativeRequestId}`),
+          ordinal: turnLane ? laneOrdinal(lane, `request:${request.nativeRequestId}`) : 0,
           status: "waiting",
           title: null,
           startedAt: now,
@@ -1126,7 +1154,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           requestId,
           ...item,
         };
-        pendingRequests.set(requestId, { request, lane, agent, runtimeRequest, turnItem });
+        pendingRequests.set(requestId, { request, lane, agent, runtimeRequest, turnItem, startup });
         yield* projection.emitNode(lane, {
           id: nodeId,
           nativeItemId: request.nativeRequestId,
@@ -1747,14 +1775,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             const caller = agent?.lane ?? state.turn?.lane;
             if (caller) yield* projection.proposeEdit(caller, request.toolCallId, request.diff);
           }
-          if (lane !== undefined) {
-            return yield* openRequest(
-              lane,
-              state.turn?.startedAt ?? (yield* DateTime.now),
-              request,
-              agent,
-            );
-          }
+          if (lane !== undefined) return yield* openRequest(state, request, { lane, agent });
           if (state.discarding) return request.cancel();
           return yield* holdForWake(state, input);
         }
@@ -1809,6 +1830,14 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           return;
         }
         yield* holdForWake(state, input);
+      });
+
+      // A session open can be waiting for approval while holding the permit needed by handleLost.
+      const connectionLost = yield* Deferred.make<never, CopilotSdkError>();
+      const reportLost = Effect.fnUntraced(function* (cause: CopilotSdkError) {
+        if (yield* Deferred.fail(connectionLost, cause)) {
+          yield* Queue.offer(inputs, { type: "lost", cause });
+        }
       });
 
       const handleLost = Effect.fnUntraced(function* (cause: unknown) {
@@ -1923,11 +1952,12 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       yield* Effect.sleep(LIVENESS_INTERVAL).pipe(
         Effect.andThen(
           Effect.suspend(() =>
-            !lost && [...threads.values()].some(isBusy)
+            !lost &&
+            (providerSession.startupPhase !== undefined || [...threads.values()].some(isBusy))
               ? copilotCall("ping", () => client.ping()).pipe(
                   // A runtime too busy to answer in time is still there.
                   Effect.timeoutOption("30 seconds"),
-                  Effect.catch((cause) => Queue.offer(inputs, { type: "lost", cause })),
+                  Effect.catch(reportLost),
                 )
               : Effect.void,
           ),
@@ -1960,14 +1990,43 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       let requestCount = 0;
       const sessionOptions = (
         state: ThreadState,
-        sessionKey: symbol,
+        startup: SessionStartup,
         selection: ModelSelection,
         config: SessionConfig,
         withheldServers: ReadonlyArray<string>,
         models: ReadonlyArray<CopilotModel>,
       ): CopilotSessionOptions => {
-        const push = (next: ThreadInput) =>
-          Queue.offerUnsafe(inputs, { type: "thread", state, session: sessionKey, input: next });
+        const sessionKey = state.sessionKey;
+        const push = (next: ThreadInput) => {
+          if (lost || state.sessionKey !== sessionKey) {
+            if (next.type === "request") next.request.cancel();
+            return;
+          }
+          if (
+            !startup.active ||
+            (next.type === "event" && !SETTLED_REQUEST_EVENTS.has(next.event.type))
+          ) {
+            Queue.offerUnsafe(inputs, { type: "thread", state, session: sessionKey, input: next });
+            return;
+          }
+          void runPromise(
+            Effect.gen(function* () {
+              if (!startup.active || startup.cancelled || lost) {
+                if (next.type === "request") next.request.cancel();
+                return;
+              }
+              if (next.type === "request")
+                return yield* openRequest(state, next.request, { startup });
+              yield* handleThreadInput(state, next);
+            }).pipe(
+              startup.permit.withPermit,
+              Effect.catchCause((cause) => {
+                if (next.type === "request") next.request.cancel();
+                return Effect.logError("copilot.event-failed", { cause });
+              }),
+            ),
+          );
+        };
         const ask = <Answer>(
           nativeId: string | undefined,
           cancelled: Answer,
@@ -1977,8 +2036,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           > & {
             readonly toolCallId?: string | undefined;
           },
-        ) =>
-          new Promise<Answer>((resolve) => {
+        ) => {
+          const answer = new Promise<Answer>((resolve) => {
             requestCount += 1;
             push({
               type: "request",
@@ -1990,6 +2049,9 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
               },
             });
           });
+          if (startup.active) startup.answers.push(answer);
+          return answer;
+        };
 
         const isAttachment = (file: string) => {
           const inside = path.relative(host.paths.attachmentsDir, path.resolve(config.cwd, file));
@@ -2293,12 +2355,40 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         });
       });
 
+      const detachAbandoned = async (nativeId: string, opening: Promise<CopilotSessionHandle>) => {
+        // A rejected open has no handle. A rejected detach leaves the id unsafe.
+        const session = await opening.catch(() => undefined);
+        try {
+          await session?.disconnect();
+          abandoned.delete(nativeId);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       /** The thread's native session under the current settings, loading it when it is not. */
       const load = Effect.fn("CopilotAdapter.load")(function* (
         state: ThreadState,
         selection: ModelSelection,
         policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
       ) {
+        if (lost)
+          return yield* protocolError("GitHub Copilot stopped. Send a message to continue.");
+        const cleanup = abandoned.get(state.nativeId);
+        if (cleanup !== undefined) {
+          const detached = yield* Effect.promise(() => cleanup).pipe(
+            Effect.timeoutOption(ABANDONED_OPEN_TIMEOUT),
+          );
+          if (Option.isNone(detached) || !detached.value) {
+            // Only a fresh CLI process can safely reuse this id while detach is uncertain.
+            const cause = protocolError(
+              "GitHub Copilot could not close the previous session. Send your message again to retry.",
+            );
+            yield* Effect.uninterruptible(handleLost(cause));
+            return yield* cause;
+          }
+        }
         state.policy = policy;
         const threadCwd = policy.cwd ?? cwd;
         const mcp = yield* McpProviderSession.withCommandsOnFirstUse(
@@ -2365,24 +2455,41 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
         state.sessionKey = sessionKey;
         state.companyRules = Deferred.makeUnsafe();
         yield* reportStartupPhase(state.created ? "resume" : "launch");
+        const startup: SessionStartup = {
+          permit: yield* Semaphore.make(1),
+          answers: [],
+          active: true,
+          cancelled: false,
+        };
+        let opening: Promise<CopilotSessionHandle> | undefined;
+        const track = async (pending: Promise<CopilotSessionHandle>) => {
+          opening = pending;
+          const session = await pending;
+          // The SDK can return before its callbacks finish, even after Stop interrupted load.
+          for (const answer of startup.answers) await answer;
+          startup.active = false;
+          return session;
+        };
         const openNative = (user: CopilotUserSettings) => {
           const nativeOptions = sessionOptions(
             state,
-            sessionKey,
+            startup,
             selection,
             { ...config, user },
             withheld,
             models,
           );
           const create = copilotCall("session.create", () =>
-            client.createSession({ ...nativeOptions, sessionId: state.nativeId }),
+            track(client.createSession({ ...nativeOptions, sessionId: state.nativeId })),
           );
           return state.created
             ? copilotCall("session.resume", () =>
-                client.resumeSession(state.nativeId, {
-                  ...nativeOptions,
-                  suppressResumeEvent: true,
-                }),
+                track(
+                  client.resumeSession(state.nativeId, {
+                    ...nativeOptions,
+                    suppressResumeEvent: true,
+                  }),
+                ),
               ).pipe(
                 Effect.catchIf(
                   (error) => error.reason === "session_missing" && neverRan,
@@ -2399,7 +2506,23 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
             (error) => config.user.sandbox !== undefined && refusesSandbox(error),
             () => openNative({ ...config.user, sandbox: undefined }),
           ),
-          Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))),
+          Effect.raceFirst(Deferred.await(connectionLost)),
+          Effect.onExit((exit) =>
+            startup.permit.withPermit(
+              Effect.gen(function* () {
+                startup.active = false;
+                startup.answers.length = 0;
+                if (exit._tag === "Failure") {
+                  state.sessionKey = Symbol("failed");
+                  if (opening !== undefined) {
+                    abandoned.set(state.nativeId, detachAbandoned(state.nativeId, opening));
+                  }
+                  yield* cancelRequests((pending) => pending.startup === startup);
+                }
+                yield* reportStartupPhase(undefined);
+              }),
+            ),
+          ),
         );
         state.rules = config.user.rules;
         const agent = state.created ? null : undefined;
@@ -2428,6 +2551,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           agentMode: "",
           agent,
         };
+        if (startup.cancelled || lost)
+          return yield* protocolError("GitHub Copilot startup was cancelled");
         return session;
       });
 
@@ -2645,7 +2770,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
       /** A request to a dead runtime fails at once, and only a new session can replace it. */
       const reportIfLost = copilotCall("ping", () => client.ping()).pipe(
         Effect.timeoutOption("2 seconds"),
-        Effect.catch((cause) => Queue.offer(inputs, { type: "lost", cause })),
+        Effect.catch(reportLost),
         Effect.asVoid,
       );
 
@@ -3165,7 +3290,8 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
           ),
         respondToRuntimeRequest: Effect.fn("CopilotAdapter.respondToRuntimeRequest")(
           function* (response: ProviderAdapter.ProviderAdapterRuntimeRequestResponseInput) {
-            yield* permit.withPermit(
+            const startup = pendingRequests.get(response.requestId)?.startup;
+            yield* (startup?.permit ?? permit).withPermit(
               Effect.gen(function* () {
                 const pending = pendingRequests.get(response.requestId);
                 if (pending === undefined) {
@@ -3176,6 +3302,10 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
                 }
                 yield* resolveRequest(pending, "resolved");
                 if (response.decision !== "cancel") return;
+                if (startup) {
+                  startup.cancelled = true;
+                  return yield* cancelRequests((other) => other.startup === startup);
+                }
                 const state = [...threads.values()].find(({ turn }) => turn?.lane === pending.lane);
                 const session = state?.session;
                 if (state?.turn == null || session == null) return;
