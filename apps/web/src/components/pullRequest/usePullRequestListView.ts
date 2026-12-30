@@ -1,3 +1,4 @@
+import { useHiddenProjectRefs } from "~/hooks/useHiddenProjects";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
   pullRequestProjectRefKey,
@@ -74,6 +75,7 @@ export function usePullRequestScope(
 ) {
   const { environments } = useEnvironments();
   const allProjects = useProjects();
+  const hiddenProjectRefs = useHiddenProjectRefs();
   const projectsKnown = useAllEnvironmentShellsBootstrapped();
   const capableEnvironments = environments
     .filter((environment) => environment.serverConfig !== null)
@@ -92,7 +94,13 @@ export function usePullRequestScope(
   const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
   const pullRequestsSupported = environmentIds.length > 0;
   const projects = allProjects.filter(
-    (project) => !project.isScratch && environmentIds.includes(project.environmentId),
+    (project) =>
+      !project.isScratch &&
+      environmentIds.includes(project.environmentId) &&
+      // A link to a hidden project still opens it.
+      (!hiddenProjectRefs.has(`${project.environmentId}:${project.id}`) ||
+        project.id === search.projectId ||
+        project.id === search.selectedProjectId),
   );
   const environmentLabels = new Map(
     environments.map((environment) => [environment.environmentId, environment.label] as const),

@@ -126,6 +126,7 @@ import {
 import {
   buildSidebarProjectPickerEntries,
   projectGroupsSpanEnvironments,
+  projectVisibilityKeys,
   resolveSidebarProjectScope,
   filterSidebarProjectScopeKeysByEnvironment,
   resolveSidebarProjectScopeKey,
@@ -145,6 +146,8 @@ import {
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { newThreadOnBranch } from "../hooks/useThreadActionMenu";
 import { useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { useHiddenProjectRefs } from "../hooks/useHiddenProjects";
+import { useProjectVisibility } from "../hooks/useProjectVisibility";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerAdvanceToNextThread } from "../advanceToNextThread";
@@ -1251,10 +1254,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showRecentSearches = searchFocused && !isSearchingThreads && recentSearches.length > 0;
   const showThreadList = !isSearchingThreads && !showRecentSearches;
   const allThreads = useQuietThreadShells(isSearchingThreads);
+  const hiddenProjectRefs = useHiddenProjectRefs();
   const threads =
-    excludedEnvironmentIds.size === 0
+    excludedEnvironmentIds.size === 0 && hiddenProjectRefs.size === 0
       ? allThreads
-      : allThreads.filter((thread) => !excludedEnvironmentIds.has(thread.environmentId));
+      : allThreads.filter(
+          (thread) =>
+            !excludedEnvironmentIds.has(thread.environmentId) &&
+            !hiddenProjectRefs.has(`${thread.environmentId}:${thread.projectId}`),
+        );
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -1374,7 +1382,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     setDepartingThreadKey((current) => (current === threadKey ? null : current));
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const rowLayout = resolveSidebarRowLayout(storedRowLayout);
-  const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
+  const searchedProjectRefs = (
+    scopedProjectGroups.length === 0 && hiddenProjectRefs.size > 0
+      ? projectGroups.filter((project) => !project.hidden)
+      : scopedProjectGroups
+  ).flatMap((project) => project.memberProjectRefs);
   const searchEnvironmentLabels =
     environmentLabelById.size > 1
       ? Object.fromEntries(
@@ -1385,9 +1397,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         )
       : undefined;
   const threadSearch = useThreadSearch(connectedEnvironmentIds, threadSearchQuery, {
-    ...(scopedProjectGroups.length === 0
+    ...(searchedProjectRefs.length === 0
       ? {}
-      : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
+      : { projectIdsByEnvironment: groupProjectIdsByEnvironment(searchedProjectRefs) }),
     ...(searchEnvironmentLabels === undefined
       ? {}
       : { environmentLabels: searchEnvironmentLabels }),
@@ -1442,6 +1454,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const target = entry?.targetProject ?? group;
     void handleNewThread(readNewThreadProjectRef(scopeProjectRef(target.environmentId, target.id)));
   });
+  const { canSetProjectVisibility, setProjectVisible } = useProjectVisibility();
+  const canHideProject = (group: SidebarProjectSnapshot) =>
+    !group.isScratch &&
+    primaryEnvironmentId !== null &&
+    canSetProjectVisibility(primaryEnvironmentId);
+  const hideProject = useStableCallback(async (group: SidebarProjectSnapshot) => {
+    if (primaryEnvironmentId === null) return;
+    const saved = await setProjectVisible(
+      primaryEnvironmentId,
+      projectVisibilityKeys(group.projectKey, group.memberProjects),
+      false,
+    );
+    if (!saved) return;
+    clearSelection();
+    toastManager.add({
+      type: "success",
+      title: gt`Project hidden in this environment`,
+      description: gt`Change it under Visibility in Settings → Projects.`,
+    });
+  });
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
@@ -1463,6 +1495,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       : { id: "pin", label: gt`Pin project`, icon: "pin" },
                   ]
                 : []),
+              ...(canHideProject(group)
+                ? [{ id: "hide", label: gt`Hide in this environment`, icon: "eye-off" }]
+                : []),
               { id: "project-settings", label: gt`Project settings`, icon: "settings" },
             ],
             position,
@@ -1480,6 +1515,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           case "pin":
           case "unpin":
             setProjectGroupPinned(group, clicked.value === "pin");
+            return;
+          case "hide":
+            void hideProject(group);
             return;
           case "project-settings":
             openProjectSettings(group);
@@ -3790,7 +3828,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : null;
 
   const viewed = newThreadContext.activeThread ?? newThreadContext.activeDraftThread;
-  const hasEnvironmentFilter = excludedEnvironmentIds.size > 0;
+  // Hidden projects narrow the automatic target like the environment filter does.
+  const hasEnvironmentFilter = excludedEnvironmentIds.size > 0 || hiddenProjectRefs.size > 0;
   const canReuseCurrentProject = shouldCreateNewThreadInCurrentProject(
     hasEnvironmentFilter,
     scopeGroups.length,
