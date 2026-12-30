@@ -19277,6 +19277,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentTurnItem = parentTask.turnItems.find(
         (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
       );
+      // Recovery reissues an unsent usage-limit resume. Retire the old attempt silently
+      // without recording a parent cancellation against the retry.
+      const recovery = childControls.thread.limitRecovery;
+      const retryingResume =
+        cancelledBeforeStart(childRun) &&
+        recovery?.autoResume === true &&
+        childRun.usageLimitContinuationOfRunId === recovery.runId;
       // Work the parent handed out before it was settled still wakes it; a follow-up that began
       // afterwards is not its own, so the result is only recorded.
       const { settledOverride, settledAt } = parentProjection.thread;
@@ -19295,7 +19302,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.
         ...(cancelled ? { cancelledRunId: childRun.id } : {}),
-        ...(cancelled || followedUpAfterSettle || isQuietFollowup(task, childControls.thread)
+        ...(cancelled ||
+        followedUpAfterSettle ||
+        retryingResume ||
+        isQuietFollowup(task, childControls.thread)
           ? { completionDelivery: { state: "disposed" as const, observedByRunId: null } }
           : {}),
       };
