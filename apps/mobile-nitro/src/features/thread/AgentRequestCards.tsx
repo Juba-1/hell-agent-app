@@ -307,6 +307,7 @@ function PendingSecretRequest(props: {
                 ? `${label} (${input.placeholder})`
                 : label,
             secure: input.secret,
+            allowsBlank: input.secret,
           };
         }),
         confirmText: mNow(msg("Save securely")),
