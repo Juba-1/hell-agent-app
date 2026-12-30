@@ -33,6 +33,11 @@ model.
   During a T3 Connect outage the host can [issue the next one itself](./06_t3-connect.md).
   The desktop app holds the host's local bootstrap secret and replaces an expiring or revoked local
   session automatically.
+- **A full disk must not lock paired devices out.** Reconnecting may be the only way to free space.
+  When there is no room to save a used DPoP proof, the server remembers it in memory and still
+  rejects its reuse, but a restart forgets it, so that proof could be used again until its time
+  window ends (about 10 minutes at most). A renewal that cannot extend the session issues a token
+  that ends no later than the session's existing deadline. Any other write failure still fails the request.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. On an address it reaches directly, a client whose socket can
