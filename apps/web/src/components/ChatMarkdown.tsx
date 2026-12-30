@@ -19,6 +19,7 @@ import {
 } from "@t3tools/shared/markdownLinks";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
 import { isHostPath, isWindowsDrivePath, resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import { isWebUrl } from "@t3tools/shared/url";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import {
   SOURCE_CONTROL_MEDIA_ASSET,
@@ -74,6 +75,7 @@ import {
   markdownImageSourceFragment,
 } from "@t3tools/client-runtime/markdown-images";
 import { mediaUrlReference } from "@t3tools/client-runtime/media-reference";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { mediaKindFromPath, mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
 import { InlineAudioPreview } from "./files/InlineAudioPreview";
 import { AttachedImagesContext, HostImageUrlContext } from "./chat/hostImageUrl";
@@ -115,6 +117,7 @@ import {
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { markdownImageGallery } from "./chat/markdownImageGallery";
 import { type MediaActionSource } from "./media/MediaActions";
+import { workspaceAssetResource } from "./files/filePreviewMode";
 import { useFileCopy } from "./files/useFileCopy";
 import { useFileDownload } from "./files/useFileDownload";
 import { resolveProtocolRelativeMediaUrl } from "./media/mediaContent";
@@ -842,6 +845,7 @@ function useChatMarkdownState(
   const pullRequestLinking = usePullRequestLinking(threadRef?.environmentId);
   const environmentId = threadRef?.environmentId ?? explicitEnvironmentId ?? null;
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
   const remoteOpen = useRemoteOpenResolution(environmentId);
@@ -1109,6 +1113,29 @@ function useChatMarkdownState(
       openPreview,
     });
   };
+  const openFileInSystemBrowser = async (ref: ScopedThreadRef, absolutePath: string) => {
+    const { environmentId } = ref;
+    const permitted = () =>
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) &&
+      readEnvironmentScope(environmentId, AuthFilesystemReadScope);
+    if (!permitted()) return AsyncResult.failure(Cause.interrupt());
+    const connection = readPreparedConnection(environmentId);
+    if (!connection) throw new Error(gt`Environment is not connected.`);
+    const resource = workspaceAssetResource({
+      kind: "workspace-file",
+      threadRef: ref,
+      draft: false,
+      workspaceRoot: cwd ?? "",
+      absolutePath,
+    });
+    const result = await createAssetUrl({ environmentId, input: { resource } });
+    if (result._tag === "Failure") return result;
+    if (!permitted()) return AsyncResult.failure(Cause.interrupt());
+    const url = resolveAssetUrl(connection.httpBaseUrl, result.value.relativeUrl);
+    if (!url || !isWebUrl(url)) throw new Error(gt`The file could not be loaded. Try again.`);
+    await openInSystemBrowser(url);
+    return AsyncResult.success(undefined);
+  };
   const findWorkspaceFileMatch = async (fileLinkMeta: MarkdownFileLinkMeta) => {
     const workspaceRelativePath = fileLinkMeta.workspaceLookupPath;
     if (
@@ -1368,6 +1395,11 @@ function useChatMarkdownState(
         onOpenInBrowser={
           canPreviewFiles && isBrowserPreviewFile(fileLinkMeta.filePath)
             ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
+            : undefined
+        }
+        onOpenInSystemBrowser={
+          threadRef && canUseShellActions && canReadFiles && /\.html?$/i.test(fileLinkMeta.filePath)
+            ? async () => openFileInSystemBrowser(threadRef, (await resolveHostPath()).absolutePath)
             : undefined
         }
       >
