@@ -98,6 +98,7 @@ const layerCapabilities = Layer.effectContext(
                 new ConnectionTransientError({
                   reason: "network",
                   detail: error.message,
+                  hop: "relay",
                 }),
             ),
           );
