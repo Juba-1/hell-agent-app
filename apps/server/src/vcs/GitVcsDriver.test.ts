@@ -2455,6 +2455,37 @@ it.effect("a capture after a timed-out one does not filter unchanged files again
     yield* checkpoint(2, "other");
     yield* checkpoint(3);
     assert.strictEqual(yield* fs.readFileString(filtered), "");
+
+    // If preparation cannot replace the old index, neither status nor staging should use it.
+    yield* fs.utimes(asset, 1_700_000_200, 1_700_000_200);
+    yield* runGit(cwd, ["add", "asset.bin"]);
+    timeOut = true;
+    assert.strictEqual((yield* Effect.flip(checkpoint(4)))._tag, "VcsProcessTimeoutError");
+    timeOut = false;
+    assert.lengthOf(jobs, 2);
+    const root = path.join(cwd, ".git", "t3-checkpoint-indexes");
+    const blocked = (yield* fs.readDirectory(root)).map((dir) =>
+      path.join(root, dir, "meta.json.tmp"),
+    );
+    for (const file of blocked) yield* fs.makeDirectory(file);
+    yield* jobs[1]!;
+    for (const file of blocked) yield* fs.remove(file, { recursive: true });
+
+    yield* fs.writeFileString(filtered, "");
+    const copy = (from: number, to: number) =>
+      driver.checkpoints.copyCheckpointRefIfUnchanged({
+        cwd,
+        fromCheckpointRef: CheckpointRef.make(`refs/t3/checkpoints/filtered/turn/${from}`),
+        toCheckpointRef: CheckpointRef.make(`refs/t3/checkpoints/filtered/turn/${to}`),
+      });
+    const copied = yield* copy(3, 5);
+    assert.strictEqual(yield* fs.readFileString(filtered), "");
+    assert.isFalse(copied);
+    // A new thread must not borrow the failed scope's stale index either.
+    yield* checkpoint(1, "new-thread");
+    yield* checkpoint(5);
+    assert.isTrue(yield* copy(5, 6));
+    assert.strictEqual(yield* fs.readFileString(filtered), "");
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
