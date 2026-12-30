@@ -49,6 +49,7 @@ import {
   OrchestrationV2ProviderThread,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ProviderUsageLimitsUpdate } from "@t3tools/contracts/providerUsageLimits";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -203,6 +204,7 @@ interface ClaudeHarnessOptions {
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly routeModelCatalog?: ClaudeAdapter.ClaudeAdapterOptions["routeModelCatalog"];
   readonly onSessionInit?: ClaudeAdapter.ClaudeAdapterOptions["onSessionInit"];
+  readonly usage?: ClaudeAdapter.ClaudeAdapterOptions["usage"];
   readonly installationGate?: ProviderInstallationGate.ProviderInstallationGate["Service"];
   readonly resolveSettings?: typeof ClaudeSdk.resolveSettings;
   readonly fileSystem?: FileSystem.FileSystem;
@@ -282,6 +284,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       ? {}
       : { routeModelCatalog: options.routeModelCatalog }),
     ...(options.onSessionInit === undefined ? {} : { onSessionInit: options.onSessionInit }),
+    ...(options.usage === undefined ? {} : { usage: options.usage }),
     ...(options.installationGate === undefined
       ? {}
       : { installationGate: options.installationGate }),
@@ -394,7 +397,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
       runId: turn.runId,
       providerThread: turn.providerThread,
       providerTurnId: idAllocator.derive.providerTurn({
-        driver: ClaudeAdapter.CLAUDE_PROVIDER,
+        driver: ProviderDriverKind.make("claudeAgent"),
         nativeTurnId: `turn:${turn.attemptId}`,
       }),
       ...(opts.requeuedIfUnread === undefined ? {} : { requeuedIfUnread: opts.requeuedIfUnread }),
@@ -1491,13 +1494,13 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
                 providerThread: {
                   ...h.providerThread,
                   id: idAllocator.derive.providerThread({
-                    driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                    driver: ProviderDriverKind.make("claudeAgent"),
                     providerInstanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
                     nativeThreadId: imported,
                   }),
                   providerSessionId: null,
                   nativeThreadRef: {
-                    driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                    driver: ProviderDriverKind.make("claudeAgent"),
                     nativeId: imported,
                     strength: "strong",
                   },
@@ -1563,7 +1566,7 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
         const withNative = (nativeId: string): OrchestrationV2ProviderThread => ({
           ...h.providerThread,
           nativeThreadRef: {
-            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            driver: ProviderDriverKind.make("claudeAgent"),
             nativeId,
             strength: "strong",
           },
@@ -1624,7 +1627,7 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           ...h.providerThread,
           providerSessionId: null,
           nativeThreadRef: {
-            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            driver: ProviderDriverKind.make("claudeAgent"),
             nativeId: "native-thread-not-in-this-home",
             strength: "strong",
           },
@@ -4240,7 +4243,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
             nodeId: NodeId.make("node-bg-compaction"),
             runAttemptId: RunAttemptId.make("attempt-claude-bg-compaction"),
             nativeTurnRef: {
-              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              driver: ProviderDriverKind.make("claudeAgent"),
               nativeId: uuid(6),
               strength: "weak",
             },
@@ -7928,7 +7931,33 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
     },
   ])("classifies retried terminal API failures after $name", ({ parentErrors, expectedLimit }) =>
     Effect.gen(function* () {
-      const h = yield* makeClaudeHarness();
+      const weekly = {
+        id: "seven_day",
+        kind: "weekly",
+        label: "Weekly",
+        usedPercent: 100,
+      } as const;
+      const checkedAt = "2026-09-24T01:10:00.000Z";
+      const usageUpdates: Array<ProviderUsageLimitsUpdate> = [];
+      const h = yield* makeClaudeHarness({
+        usage: {
+          getSnapshot: Effect.succeed({
+            instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt,
+            models: [],
+            slashCommands: [],
+            skills: [],
+            usageLimits: { checkedAt, windows: [{ ...weekly, overageAllowed: true }] },
+          }),
+          applyUsageLimits: (update) => Effect.sync(() => void usageUpdates.push(update)),
+        },
+      });
       yield* h.startTurn("Continue.");
       for (const evidence of parentErrors) {
         yield* h.claude.emit(
@@ -7941,6 +7970,7 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
                       status: "rejected",
                       rateLimitType: "five_hour",
                       resetsAt: 1790298600,
+                      overageStatus: "rejected",
                     },
                   },
                 }
@@ -7958,6 +7988,10 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       assert.equal(
         terminal.failure.resetAt,
         expectedLimit ? "2026-09-25T01:10:00.000Z" : undefined,
+      );
+      assert.deepEqual(
+        usageUpdates.map((update) => update.windows),
+        [[{ ...weekly, overageAllowed: false }]],
       );
     }).pipe(Effect.provide(layerAdapterTest)),
   );
@@ -8285,7 +8319,7 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       yield* h.claude.emit(F.promptSuggestion("Tag the release"));
       assert.deepEqual(yield* h.harness.awaitEventOf("prompt_suggestion.updated"), {
         type: "prompt_suggestion.updated",
-        driver: ClaudeAdapter.CLAUDE_PROVIDER,
+        driver: ProviderDriverKind.make("claudeAgent"),
         threadId: h.threadId,
         runId: followUp.runId,
         text: "Tag the release",
@@ -8351,7 +8385,7 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
         const suggestion = yield* h.harness.awaitEventOf("prompt_suggestion.updated");
         assert.deepEqual(suggestion, {
           type: "prompt_suggestion.updated",
-          driver: ClaudeAdapter.CLAUDE_PROVIDER,
+          driver: ProviderDriverKind.make("claudeAgent"),
           threadId: h.threadId,
           runId: turn.runId,
           text: "add tests for subtract",
@@ -9189,7 +9223,7 @@ describe("ClaudeAdapter rollback", () => {
               sourceProviderThread: {
                 ...h.providerThread,
                 nativeThreadRef: {
-                  driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                  driver: ProviderDriverKind.make("claudeAgent"),
                   nativeId: "source-native-session",
                   strength: "strong",
                 },
@@ -9290,7 +9324,7 @@ describe("ClaudeAdapter rollback", () => {
         const pinnedThread: OrchestrationV2ProviderThread = {
           ...h.providerThread,
           nativeConversationHeadRef: {
-            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            driver: ProviderDriverKind.make("claudeAgent"),
             nativeId: pinnedHead,
             strength: "weak",
           },
@@ -9857,7 +9891,7 @@ describe("ClaudeAdapter rollback", () => {
             id: ProviderTurnId.make("earlier"),
             ordinal: turn.ordinal - 1,
             nativeTurnRef: {
-              driver: ClaudeAdapter.CLAUDE_PROVIDER,
+              driver: ProviderDriverKind.make("claudeAgent"),
               nativeId: earlierCursor,
               strength: "weak" as const,
             },
