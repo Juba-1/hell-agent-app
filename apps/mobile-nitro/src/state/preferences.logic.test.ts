@@ -107,6 +107,7 @@ describe("decodePreferences", () => {
       ],
       workingShelfEnabled: false,
       boringSidebarEnabled: true,
+      modelPickerUsageEnabled: true,
       foldBackgroundUpdates: true,
       labsWarningAccepted: true,
       hiddenSettingsUnlocked: true,
