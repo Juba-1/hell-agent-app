@@ -680,6 +680,11 @@ export function openAppLink(link: AppLink): void {
   }
 }
 
+export function agentNotificationOnScreen() {
+  const tabs = tabsState();
+  return threadDeepLinkOnScreen(tabs?.routes[tabs.index ?? 0]?.state?.routes ?? []);
+}
+
 /** App's NavigationContainer `onStateChange`: suppresses foreground banners, tracks split selection & resolves prompt links. */
 export function recordRootNavigationState(): void {
   const route = container?.getCurrentRoute();
@@ -723,8 +728,7 @@ export function recordRootNavigationState(): void {
     if (changed) appAtomRegistry.set(selectedSplitDetailsAtom, nextMap);
   }
 
-  const activeRoutes = tabs?.routes[tabs.index ?? 0]?.state?.routes ?? [];
-  t3Platform().setForegroundSuppressedDeepLink(threadDeepLinkOnScreen(activeRoutes));
+  t3Platform().setForegroundSuppressedDeepLink(agentNotificationOnScreen());
 
   resolvePendingNewTaskPromptLink(promptLinkNav);
   resolvePendingThreadPromptLink(isThreadOnActiveStack);
