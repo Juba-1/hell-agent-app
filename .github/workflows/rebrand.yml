@@ -1,0 +1,20 @@
+name: Rebrand to Juba Agent
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  rebrand:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rename visible branding
+        run: |
+          grep -rl "T3 Code" apps packages --include="*.tsx" --include="*.ts" --include="*.html" --include="*.json" | head -200 | xargs sed -i "s/T3 Code/Juba Agent/g" || true
+          grep -rl "t3code" apps/web apps/server --include="*.html" --include="*.json" | head -50 | xargs sed -i "s/t3code/juba-agent/g" || true
+      - name: Commit rebrand
+        run: |
+          git config user.name "Juba Agent"
+          git config user.email "juba-agent@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Rebrand app to Juba Agent"
+          git push
