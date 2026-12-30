@@ -22,6 +22,7 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { field, text } from "../unknownField.ts";
 import { shouldPrepareBackgroundCompaction } from "../BackgroundCompaction.ts";
+import { makeSideChatContext } from "../ContextHandoffService.ts";
 import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workflowAgentAnswers.ts";
 import {
   initialWorkflowAgentTranscriptCursor,
@@ -3147,6 +3148,7 @@ export function makeClaudeQueryOptions(input: {
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
   readonly onStop?: HookCallback;
+  readonly sideChatParentThreadId?: ThreadId;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
   readonly appendSystemPromptFileText?: string;
@@ -3327,9 +3329,33 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    browserInstructions ||
+    input.sideChatParentThreadId !== undefined ||
+    input.onStop !== undefined
       ? {
           hooks: {
+            ...(input.sideChatParentThreadId === undefined
+              ? {}
+              : {
+                  SessionStart: [
+                    {
+                      matcher: "compact",
+                      hooks: [
+                        () =>
+                          Promise.resolve({
+                            hookSpecificOutput: {
+                              hookEventName: "SessionStart",
+                              additionalContext: makeSideChatContext({
+                                parentThreadId: input.sideChatParentThreadId!,
+                                digest: [],
+                              }),
+                            },
+                          }),
+                      ],
+                    },
+                  ],
+                }),
             ...(deviceInstructions || browserInstructions
               ? {
                   SubagentStart: [
@@ -4806,6 +4832,7 @@ export function claudeEffectiveQueryPolicyKey(
     readonly sdkSettings?: ClaudeSdkSettings;
     /** Identifies the workspace variables: a process keeps the ones it started with. */
     readonly environmentKey?: string;
+    readonly sideChatParentThreadId?: ThreadId;
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterRuntimePolicy["workspace"],
@@ -4822,6 +4849,9 @@ export function claudeEffectiveQueryPolicyKey(
     mcpServers: mcpOverrides.mcpServers,
     // Skill switches load at process start, so a change reopens the query.
     sdkSettings: mcpOverrides.sdkSettings,
+    ...(mcpOverrides.sideChatParentThreadId === undefined
+      ? {}
+      : { sideChatParentThreadId: mcpOverrides.sideChatParentThreadId }),
   });
 }
 
@@ -17204,9 +17234,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const environmentKey = ProviderAdapter.runtimePolicyEnvironmentKey(
             turnInput.runtimePolicy,
           );
+          const sideChatParentThreadId = turnInput.sideChatParentThreadId;
           const openedQueryPolicyKey = claudeEffectiveQueryPolicyKey(
             queryPolicy,
-            { ...mcpOverrides, environmentKey },
+            {
+              ...mcpOverrides,
+              environmentKey,
+              ...(sideChatParentThreadId === undefined ? {} : { sideChatParentThreadId }),
+            },
             turnInput.runtimePolicy.workspace,
           );
           const backgroundWorkPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, {
@@ -17214,6 +17249,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             environmentKey: ProviderAdapter.runtimePolicyEnvironmentAccountKey(
               turnInput.runtimePolicy,
             ),
+            ...(sideChatParentThreadId === undefined ? {} : { sideChatParentThreadId }),
           });
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -17534,6 +17570,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             onUserDialog,
             onElicitation,
             onStop,
+            ...(sideChatParentThreadId === undefined ? {} : { sideChatParentThreadId }),
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
