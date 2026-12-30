@@ -1,0 +1,27 @@
+name: Build Juba Agent
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12.26.0 --activate
+      - name: Install
+        run: pnpm install --frozen-lockfile || pnpm install
+      - name: Build server and web
+        run: pnpm --filter t3 --filter @t3tools/web build
+      - name: List outputs
+        run: |
+          ls -la apps/server apps/web
+          du -sh apps/server/dist apps/web/dist 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: juba-agent-build
+          path: |
+            apps/server/dist
+            apps/web/dist
+          if-no-files-found: warn
