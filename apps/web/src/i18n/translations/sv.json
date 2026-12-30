@@ -13010,5 +13010,7 @@
   "b6a3887f9f88accc": ["Blandat · ansluten på ", ["count"], " av ", ["total"]],
   "48f84d1e9a268072": ["Blandat · inloggad på ", ["count"], " av ", ["total"]],
   "e093287cf174e3bb": "Ingen behörighet att ändra",
-  "2b2a670d42a82cb0": "Avstängd"
+  "2b2a670d42a82cb0": "Avstängd",
+  "e89787f05057f127": "Inlästa färdigheter och MCP-servrar",
+  "8a6f956f86e753af": "Inlästa färdigheter och MCP"
 }

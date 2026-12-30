@@ -12736,5 +12736,7 @@
   "b6a3887f9f88accc": ["Mixed · connected on ", ["count"], " of ", ["total"]],
   "48f84d1e9a268072": ["Mixed · signed in on ", ["count"], " of ", ["total"]],
   "e093287cf174e3bb": "No permission to change it",
-  "2b2a670d42a82cb0": "Turned off"
+  "2b2a670d42a82cb0": "Turned off",
+  "e89787f05057f127": "Loaded skills and MCP servers",
+  "8a6f956f86e753af": "Loaded skills and MCP"
 }

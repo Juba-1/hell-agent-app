@@ -1,5 +1,11 @@
-import { useAtomMount, useAtomValue } from "@effect/atom-react";
+import {
+  deriveThreadLoadedTools,
+  threadToolSections,
+} from "@t3tools/client-runtime/state/thread-loaded-tools";
+import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
+import { useAtomMount, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
+import { atomCommandFailureMessage } from "@t3tools/client-runtime/state/runtime";
 import { scopeThreadShell, type EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   deriveWorkflowGroups,
@@ -9,6 +15,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   deriveThreadSubagentsOverview,
+  partitionProjectionSubagents,
   deriveThreadTurnSubagents,
   hasAnyThreadSubagents,
   resolveSubagentPillSegment,
@@ -46,6 +53,7 @@ import {
   environmentThreadShells,
   threadFamilies,
 } from "../../state/threads.ts";
+import { Button } from "../../ui/Button.tsx";
 import { GlassSurface } from "../../ui/GlassSurface.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
@@ -477,6 +485,29 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
   const allProjects = useAtomValue(environmentProjects.projectsAtom);
 
   const providerLookup = useMemo(() => buildSubagentProviderLookup(serverConfig), [serverConfig]);
+  const toolsAtom = serverEnvironment.toolsList({
+    environmentId: threadRef.environmentId,
+    input: { threadId: threadRef.threadId },
+  });
+  const toolsResult = useAtomValue(toolsAtom);
+  const refreshTools = useAtomRefresh(toolsAtom);
+  const toolsError =
+    toolsResult._tag === "Failure" ? atomCommandFailureMessage(toolsResult, m) : null;
+  const toolsLoading = AsyncResult.isInitial(toolsResult);
+  const tools = deriveThreadLoadedTools(
+    AsyncResult.getOrElse(toolsResult, () => null),
+    parentShell?.providerInstanceId ?? null,
+    partitionProjectionSubagents(subagentsSource).eligible,
+  );
+  const toolSections = threadToolSections(
+    tools,
+    (id) => {
+      const provider = providerLookup.byInstanceId.get(id)?.provider;
+      return provider ? resolveProviderInstanceDisplayName(provider) : id;
+    },
+    { skills: m(msg("Skills")), mcp: m(msg("MCP servers")) },
+  );
+  const [expandedTool, setExpandedTool] = useState<string | null>(null);
   const projectsById = useMemo(() => {
     const map = new Map<ProjectId, OrchestrationProjectShell>();
     for (const project of allProjects) {
@@ -605,7 +636,10 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
       {/* A thread keeps every agent it ever started. Each top-level agent is a List cell of its
         own, so only the ones on screen are mounted; a card's cells join into one card. */}
       <ScrollPage lazy paddingHorizontal={20} paddingTop={8} paddingBottom={24}>
-        {sections.length === 0 ? (
+        {sections.length === 0 &&
+        toolSections.length === 0 &&
+        !toolsLoading &&
+        toolsError === null ? (
           <Text
             key="empty"
             fontSize={14}
@@ -662,6 +696,79 @@ export function ThreadAgentsScreen(props?: { readonly inspector?: ThreadAgentsIn
             });
           })
         )}
+        {toolsLoading ? (
+          <Text
+            key="tools-loading"
+            fontSize={14}
+            color={theme.muted}
+            textAlign="center"
+            layout={{ paddingTop: 24 }}
+          >
+            {m(msg("Loading…"))}
+          </Text>
+        ) : null}
+        {toolsError !== null ? (
+          <View
+            key="tools-error"
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingTop: SECTION_GAP,
+            }}
+          >
+            <Text layout={{ flex: 1 }} fontSize={14} color={theme.muted} numberOfLines={0}>
+              {toolsError}
+            </Text>
+            <Button
+              label={m(msg("Retry"))}
+              compact
+              disabled={toolsResult.waiting}
+              onPress={refreshTools}
+            />
+          </View>
+        ) : null}
+        {toolSections.map(({ key, title, rows }) => (
+          <View key={key} layout={{ paddingTop: SECTION_GAP }}>
+            <TreeCard>
+              <Pressable
+                layout={{ flexDirection: "row", alignItems: "center", padding: 16, gap: 8 }}
+                onPress={() => setExpandedTool(expandedTool === key ? null : key)}
+              >
+                <Text
+                  layout={{ flex: 1 }}
+                  fontSize={16}
+                  fontWeight="medium"
+                  color={theme.foreground}
+                >
+                  {title}
+                </Text>
+                <Text fontSize={14} color={theme.muted}>
+                  {String(rows.length)}
+                </Text>
+                <Icon
+                  name={expandedTool === key ? "chevron.up" : "chevron.down"}
+                  size={14}
+                  color={theme.muted}
+                />
+              </Pressable>
+              {expandedTool === key
+                ? rows.map(({ name, detail }) => (
+                    <View key={name} layout={{ paddingHorizontal: 16, paddingBottom: 12, gap: 2 }}>
+                      <Text fontSize={15} color={theme.foreground}>
+                        {name}
+                      </Text>
+                      {detail ? (
+                        <Text fontSize={13} color={theme.muted}>
+                          {detail}
+                        </Text>
+                      ) : null}
+                    </View>
+                  ))
+                : null}
+            </TreeCard>
+          </View>
+        ))}
       </ScrollPage>
     </View>
   );
