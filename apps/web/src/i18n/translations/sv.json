@@ -12995,5 +12995,10 @@
   "b6a3887f9f88accc": ["Blandat · ansluten på ", ["count"], " av ", ["total"]],
   "48f84d1e9a268072": ["Blandat · inloggad på ", ["count"], " av ", ["total"]],
   "e093287cf174e3bb": "Ingen behörighet att ändra",
-  "2b2a670d42a82cb0": "Avstängd"
+  "2b2a670d42a82cb0": "Avstängd",
+  "dab9aea4c2b8b0af": "Återställ visning av tråddetaljer till standard",
+  "9b6cf113432ce154": "Visa tråddetaljer",
+  "3235c53959bacf7d": "tråd detaljer kort panel dölj dold standard nya trådar utrymme",
+  "58b7b16215c6e911": "Visar kortet med tråddetaljer i trådar där du inte har växlat det. Knappen i rubrikfältet växlar det fortfarande i alla trådar.",
+  "6599b1e09cad2bc5": "Visa tråddetaljer som standard"
 }
