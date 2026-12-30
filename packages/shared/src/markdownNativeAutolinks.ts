@@ -6,6 +6,7 @@ import { SCRIPT_PUNCTUATION } from "./markdownLinks.ts";
 import {
   isBareLink,
   remarkEndAutolinksAtScriptPunctuation,
+  urlBeforeParenSuffix,
 } from "./markdownScriptPunctuationAutolinks.ts";
 import { remarkKeepWindowsProsePaths } from "./markdownWindowsPaths.ts";
 
@@ -89,6 +90,9 @@ export function nativeAutolinkEdit(
     inUnfinishedHtmlTag(source, start)
   )
     return null;
+  // Written shorter here rather than in the tree, so such a URL costs no parse of its own.
+  const url = urlBeforeParenSuffix(link.url);
+  if (url !== link.url) return { start, end: start + url.length, content: `<${url}>` };
   // Web keeps the `_` and `~` GFM drops from a URL's end (remarkKeepAutolinkSuffixes).
   const suffix = next?.type === "text" ? (/^[_~]+/.exec(next.value)?.[0] ?? "") : "";
   const to = source.startsWith(suffix, end) ? end + suffix.length : end;
