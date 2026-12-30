@@ -1,4 +1,4 @@
-import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2DomainEvent,
@@ -7,6 +7,7 @@ import type {
 import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -383,6 +384,17 @@ export const make = Effect.gen(function* () {
       })),
     );
 
+    const isDue = (key: string) => !scheduled.has(key) || scheduledLookups.has(key);
+    // A project with no usable remote must not lengthen another project's batch window.
+    const sweepSizes = new Map<ProjectId, number>();
+    if (request.threadId === null && !request.backfill) {
+      for (const [key, group] of groups) {
+        const { projectId, branch } = group[0]!;
+        if (branch !== null && isDue(key)) {
+          sweepSizes.set(projectId, (sweepSizes.get(projectId) ?? 0) + 1);
+        }
+      }
+    }
     yield* Effect.forEach(
       groups,
       ([key, group]) =>
@@ -390,7 +402,7 @@ export const make = Effect.gen(function* () {
           const first = group[0]!;
           const project = projects.get(first.projectId);
           if (project === undefined) return finishBackfill(group);
-          if (scheduled.has(key) && !scheduledLookups.has(key)) return;
+          if (!isDue(key)) return;
           const { project: resolvedProject, repository } =
             yield* resolveProjectForPullRequestDiscovery(project, repositoryIdentities, {
               refresh: request.refresh,
@@ -401,10 +413,18 @@ export const make = Effect.gen(function* () {
           const detected =
             first.branch === null
               ? null
-              : yield* git.branchPullRequest(
-                  { cwd, branch: first.branch },
-                  { refresh: request.refresh, confirmTerminal: false },
-                );
+              : yield* git
+                  .branchPullRequest(
+                    { cwd, branch: first.branch },
+                    { refresh: request.refresh, confirmTerminal: false },
+                  )
+                  .pipe(
+                    Effect.provideService(
+                      SourceControlRateLimit.BranchSweepSize,
+                      // A finished turn's lookup waits for this sweep, so stop trading time for quota.
+                      queuedThreadRequests.size === 0 ? (sweepSizes.get(first.projectId) ?? 0) : 0,
+                    ),
+                  );
           if (first.branch !== null) noPullRequestRechecks.record(key, nowMs, detected !== null);
           if (detected !== null && !pullRequestMatchesProject(detected, resolvedProject)) {
             return finishBackfill(group);
