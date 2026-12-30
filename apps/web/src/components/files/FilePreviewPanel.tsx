@@ -87,7 +87,7 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
 import { useDiffThemeName } from "~/lib/diffRendering";
 import { observeResize } from "~/lib/observeResize";
-import { useOwnerWindow } from "~/lib/ownerWindow";
+import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { FILE_PREVIEW_DIALOG_ID } from "~/lib/previewFocus";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import { cn } from "~/lib/utils";
@@ -164,6 +164,7 @@ import { resolveCenteredFileLineScrollTop } from "./fileLineReveal";
 import { DiffCommentAnnotation } from "../diffs/DiffCommentAnnotation";
 import { useLongLineNotes } from "../diffs/StyledDiffCodeView";
 import { projectFileCacheKey } from "./fileContentRevision";
+import { isEditableOrSearchTarget } from "./sourceSelection";
 import {
   filePreviewReadErrorMessage,
   isMarkdownPreviewFile,
@@ -761,6 +762,15 @@ const REVEAL_GUARD_FRAMES = 20;
 const REVEAL_GUARD_TOLERANCE_PX = 2;
 /** A restore that takes longer than this finishes in view, so the file never stays blank. */
 const RESTORE_MAX_HIDDEN_MS = 500;
+const RESTORE_CANCEL_KEYS = new Set([
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ArrowUp",
+  "ArrowDown",
+  " ",
+]);
 
 interface ReadingPosition {
   /** The first line in view; null when its rows had not rendered yet. */
@@ -793,6 +803,10 @@ interface FileRevealState {
   scrollContainer: HTMLElement | null;
   /** Set until the view shows `position` or the reader scrolls. */
   cancelRestore: (() => void) | null;
+  /** Whether the last render had the whole file; undefined when it is never partial. */
+  complete: boolean | undefined;
+  /** Set while the saved position lies past a partial file; called once full text renders. */
+  retryRestore: (() => void) | null;
   /** Where the view settled on the revealed line, while it is still there. */
   revealedScrollTop: number | null;
 }
@@ -824,6 +838,8 @@ function useFileLineReveal(
       position: saved?.position ?? null,
       scrollContainer: null,
       cancelRestore: null,
+      complete: undefined,
+      retryRestore: null,
       revealedScrollTop: null,
     };
     if (!existingState) revealStatesByPath.set(stateKey, state);
@@ -836,6 +852,7 @@ function useFileLineReveal(
       state.cancelGuard?.();
       state.cancelRestore?.();
       state.cancelRestore = null;
+      state.retryRestore = null;
     };
 
     const scrollContainer = fileContainer.closest<HTMLElement>(".file-preview-virtualizer");
@@ -870,6 +887,7 @@ function useFileLineReveal(
 
     if (!(instance instanceof VirtualizedFile)) return;
 
+    state.complete = complete;
     if (state.latestRequestId !== revealRequestId) {
       cancelPendingReveal();
       state.latestRequestId = revealRequestId;
@@ -877,6 +895,7 @@ function useFileLineReveal(
     }
 
     if (scrollContainer && state.scrollContainer !== scrollContainer) {
+      state.cancelRestore?.();
       state.scrollContainer = scrollContainer;
       const { position } = state;
       // A pending line reveal owns the scroll position.
@@ -899,7 +918,10 @@ function useFileLineReveal(
           readerInput.abort();
           clearTimeout(showTimer);
           show();
-          if (state.cancelRestore === cancelRestore) state.cancelRestore = null;
+          if (state.cancelRestore === cancelRestore) {
+            state.cancelRestore = null;
+            state.retryRestore = null;
+          }
         };
         const scrollToSavedLine = (savedLine: number) => {
           scrollsLeft -= 1;
@@ -923,7 +945,7 @@ function useFileLineReveal(
             // Rows measured on arrival can make the file taller than the height that clamped the scroll.
             if (line !== null && distance > scrollContainer.clientHeight && scrollsLeft > 0) {
               // The file can have lost the saved line since.
-              line = resolveRevealLine(instance.file?.contents, line, complete) ?? line;
+              line = resolveRevealLine(instance.file?.contents, line, state.complete) ?? line;
               scrollToSavedLine(line);
               return;
             }
@@ -944,15 +966,24 @@ function useFileLineReveal(
               finishRestore();
               return;
             }
+            const currentComplete = state.complete;
             // Wait for the virtualizer to size the file so the scroll is not clamped.
             const fits =
               line === null
                 ? scrollContainer.scrollHeight - scrollContainer.clientHeight >= offset
                 : scrollContainer.scrollHeight >= Math.floor(instance.height) &&
-                  (complete !== false ||
-                    resolveRevealLine(instance.file?.contents, line, complete) !== null);
+                  (currentComplete !== false ||
+                    resolveRevealLine(instance.file?.contents, line, currentComplete) !== null);
             if (!fits && attempt < REVEAL_MAX_ATTEMPTS) {
               restoreScroll(attempt + 1);
+            } else if (!fits && currentComplete === false) {
+              // A partial preview would clamp the position; stay visible and retry once full text renders.
+              clearTimeout(showTimer);
+              show();
+              state.retryRestore = () => {
+                state.retryRestore = null;
+                restoreScroll(0);
+              };
             } else if (line === null) {
               scrollContainer.scrollTop = offset;
               finishRestore();
@@ -962,16 +993,53 @@ function useFileLineReveal(
           });
         };
         state.cancelRestore = cancelRestore;
+        const onPointerDown = (event: PointerEvent) => {
+          if (!isEditableOrSearchTarget(event)) cancelRestore();
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (!RESTORE_CANCEL_KEYS.has(event.key) || isEditableOrSearchTarget(event)) return;
+          const { target } = event;
+          // Focus on the page or the panel around the preview also scrolls it; the file tree does not.
+          if (
+            isElementOfAnyWindow(target) &&
+            (target.contains(scrollContainer) || scrollContainer.contains(target))
+          ) {
+            cancelRestore();
+          }
+        };
+        const onScroll = () => {
+          if (state.retryRestore !== null && scrollContainer.scrollTop !== 0) cancelRestore();
+        };
         // The viewer stops watching for input once it settles, a frame before the restore finishes.
-        for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
-          scrollContainer.addEventListener(type, cancelRestore, {
-            passive: true,
-            capture: true,
-            signal: readerInput.signal,
-          });
-        }
+        scrollContainer.addEventListener("wheel", cancelRestore, {
+          passive: true,
+          capture: true,
+          signal: readerInput.signal,
+        });
+        scrollContainer.addEventListener("touchstart", cancelRestore, {
+          passive: true,
+          capture: true,
+          signal: readerInput.signal,
+        });
+        // Capture, because Pierre stops gutter pointer events.
+        scrollContainer.addEventListener("pointerdown", onPointerDown, {
+          capture: true,
+          signal: readerInput.signal,
+        });
+        const view = scrollContainer.ownerDocument.defaultView ?? window;
+        view.addEventListener("keydown", onKeyDown, {
+          capture: true,
+          signal: readerInput.signal,
+        });
+        scrollContainer.addEventListener("scroll", onScroll, {
+          passive: true,
+          signal: readerInput.signal,
+        });
         restoreScroll(0);
       }
+    } else if (state.retryRestore && complete !== false) {
+      // The finished file is laid out by this render, so retry the parked restore.
+      state.retryRestore();
     }
 
     if (revealLine === null) {

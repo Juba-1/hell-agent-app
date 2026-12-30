@@ -245,6 +245,7 @@ function FileContent(props: {
   readonly mediaSource?: MediaActionsSource;
   readonly resolveVideoUri: () => Promise<string | null>;
   readonly fileContents: string | null;
+  readonly previousContents: string | null;
   readonly fileError: string | null;
   readonly relativePath: string;
   readonly threadId: ThreadId | null;
@@ -384,6 +385,7 @@ function FileContent(props: {
         <SourceFileSurface
           key={props.initialLine}
           contents={props.fileContents}
+          previousContents={props.previousContents}
           path={props.relativePath}
           initialLine={props.initialLine}
           headerInsetTop={props.truncated ? 0 : undefined}
@@ -763,7 +765,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
   );
   const fileData = fileQuery.data as ProjectReadFileResult | null;
   const [fileRefreshCount, setFileRefreshCount] = useState(0);
-  const fullText = useFullFileText({
+  const { text: fullText, previous: previousFullText } = useFullFileText({
     environmentId,
     threadId,
     absolutePath:
@@ -1247,6 +1249,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           mediaSource={mediaSource}
           resolveVideoUri={assetPreview.refresh}
           fileContents={fileContents}
+          previousContents={previousFullText}
           fileError={decodedTextPending ? null : fileQuery.error}
           initialLine={targetLine}
           relativePath={relativePath}
