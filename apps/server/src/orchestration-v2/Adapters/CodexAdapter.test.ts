@@ -1036,6 +1036,13 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       expectedOwn: true,
     },
     {
+      serverName: "executor",
+      asked: false,
+      runtimeMode: "full-access" as const,
+      decision: "decline" as const,
+      expectedOwn: false,
+    },
+    {
       serverName: "deploys",
       asked: true,
       runtimeMode: "auto-accept-edits" as const,
@@ -1086,7 +1093,11 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         const turn = yield* thread.startTurn("Open a pull request.", {
           runtimePolicy: { runtimeMode },
         });
-        const request = yield* turn.awaitRequest();
+        const request = yield* turn
+          .awaitRequest()
+          .pipe(Effect.raceFirst(turn.awaitTerminal().pipe(Effect.as(undefined))));
+        assert.isDefined(request, "The turn ended without asking for confirmation");
+        assert.isUndefined(response);
         const item = harness.turnItems().findLast((entry) => entry.type === "approval_request");
         assert.deepInclude(item, { prompt: message });
         if (expectedOwn) {
@@ -1320,6 +1331,84 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         yield* turn.respond({ requestId: request.id, decision: "accept" });
         assert.equal((yield* turn.awaitTerminal()).status, "completed");
         assert.deepEqual(reply, { action: "accept", content: { approval: "once" } });
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    {
+      decision: "accept" as const,
+      field: {
+        type: "string" as const,
+        enum: ["ALLOW_ONCE", "ALLOW_AUDIENCE_ALWAYS", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+        enumNames: [
+          "Allow once",
+          "Always allow these recipients",
+          "Always allow this tool",
+          "Deny once",
+        ],
+      },
+      expected: { action: "accept", content: { approval_choice: "ALLOW_ONCE" } },
+    },
+    {
+      decision: "acceptForSession" as const,
+      field: {
+        type: "string" as const,
+        enum: ["allow_for_session", "deny"],
+        default: "allow_for_session",
+      },
+      expected: {
+        action: "accept",
+        content: { approval_choice: "allow_for_session" },
+        _meta: { persist: "session" },
+      },
+    },
+    {
+      decision: "accept" as const,
+      field: { type: "boolean" as const, title: "Approve sending this email?", default: true },
+      expected: { action: "accept", content: { approval_choice: true } },
+    },
+  ])(
+    "waits for the only valid MCP grant ($field.type, $decision) in Full access",
+    ({ decision, field, expected }) =>
+      Effect.gen(function* () {
+        let reply: unknown;
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: "mcp-approval-choice",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                reply = yield* controller.sendServerRequest("mcpServer/elicitation/request", {
+                  threadId,
+                  turnId,
+                  serverName: "mail",
+                  mode: "form",
+                  message: "Send to dana@example.com?",
+                  requestedSchema: {
+                    type: "object",
+                    properties: { approval_choice: field },
+                    required: ["approval_choice"],
+                  },
+                });
+                yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+              }),
+          },
+        });
+        const turn = yield* thread.startTurn("Send the message.", {
+          runtimePolicy: { runtimeMode: "full-access" },
+        });
+        const request = yield* turn
+          .awaitRequest()
+          .pipe(Effect.raceFirst(turn.awaitTerminal().pipe(Effect.as(undefined))));
+        assert.isDefined(request, "The turn ended without asking for confirmation");
+        const card = harness.turnItems().findLast((item) => item.type === "approval_request");
+        assert.deepEqual(
+          card?.options?.map((option) => option.decision),
+          ["cancel", "decline", decision],
+        );
+        assert.isUndefined(reply);
+        yield* turn.respond({ requestId: request.id, decision });
+        yield* turn.awaitTerminal();
+        assert.deepEqual(reply, expected);
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
