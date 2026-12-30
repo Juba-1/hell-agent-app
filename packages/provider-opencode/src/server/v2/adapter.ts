@@ -1249,6 +1249,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         tool?: { name: string; input: Record<string, unknown> };
         command: string;
         running: boolean;
+        /** A reconnect may have hidden the exit event, so `running` needs a fresh read. */
+        statusUnconfirmed?: boolean;
         awaited?: boolean;
         needsUserAction?: boolean;
         stopping?: boolean;
@@ -1260,6 +1262,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         outputPublished?: boolean;
       }
     >();
+    let shellStatusGeneration = 0;
 
     // A held wake routes its shell launches only when T3 starts its run, so marks wait on the wake.
     const heldLaunch = (state: ThreadState, taskId: string) =>
@@ -2496,6 +2499,40 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* syncRosterAncestors(shell.state);
     });
 
+    const findShell = (id: string, shell: TrackedShell) =>
+      lookupShell(id, shell).pipe(Effect.catchTags({ ShellNotFoundError: () => Effect.undefined }));
+
+    const applyShellStatus = Effect.fnUntraced(function* (
+      id: string,
+      shell: TrackedShell,
+      info: Shell.Info | undefined,
+      delta: string,
+      fromStart: boolean,
+    ) {
+      if (info === undefined) {
+        shellInfo.delete(id);
+        shell.running = false;
+        yield* emitShell(id, "interrupted");
+        shells.delete(id);
+        return;
+      }
+      shell.startedAt = DateTime.makeUnsafe(info.time.started);
+      shell.running = info.status === "running";
+      if (!shell.running) {
+        if (shellInfo.has(id)) shellInfo.set(id, { ...info, directory: shell.directory });
+        yield* emitShell(
+          id,
+          info.status === "killed" ? "interrupted" : info.exit === 0 ? "completed" : "failed",
+          info.exit,
+        );
+        shells.delete(id);
+      } else {
+        shell.statusUnconfirmed = false;
+        if (shell.published !== true || needsOutputRow(shell)) yield* emitShell(id, "running");
+        yield* emitShellOutputDelta(id, delta, fromStart);
+      }
+    });
+
     const recoverShells = Effect.fn("OpenCode2Adapter.recoverShells")(
       function* (state: ThreadState) {
         if (compareSemverVersions(connection.version, "2.2.1") < 0) return;
@@ -2568,6 +2605,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 ? { needsUserAction: true }
                 : {}),
               running: true,
+              statusUnconfirmed: true,
               output: "",
               cursor: 0,
             });
@@ -2576,37 +2614,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         for (const [id, shell] of shells) {
           if (!shell.running || !sessionsOf(state).includes(shell.state)) continue;
           yield* Effect.gen(function* () {
-            const info = yield* lookupShell(id, shell).pipe(
-              Effect.catchTags({ ShellNotFoundError: () => Effect.undefined }),
-            );
+            const info = yield* findShell(id, shell);
             if (info === undefined) {
               const root = rootOf(shell.state);
               const lost = backgroundTasks(root).find((task) => task.taskId === id);
-              shellInfo.delete(id);
-              shell.running = false;
-              yield* emitShell(id, "interrupted");
-              shells.delete(id);
               if (shell.serverExited === true && lost !== undefined) root.lostShells.push(lost);
-              return;
-            }
-            shell.serverExited = false;
-            shell.startedAt = DateTime.makeUnsafe(info.time.started);
-            const fromStart = shell.cursor === 0;
-            const delta = yield* readShellDelta(id, info.status !== "running");
-            shell.running = info.status === "running";
-            if (!shell.running) {
-              if (shellInfo.has(id)) shellInfo.set(id, { ...info, directory: shell.directory });
-              yield* emitShell(
-                id,
-                info.status === "killed" ? "interrupted" : info.exit === 0 ? "completed" : "failed",
-                info.exit,
-              );
-              shells.delete(id);
             } else {
-              if (shell.published !== true || needsOutputRow(shell))
-                yield* emitShell(id, "running");
-              yield* emitShellOutputDelta(id, delta, fromStart);
+              shell.serverExited = false;
             }
+            const fromStart = shell.cursor === 0;
+            const delta =
+              info === undefined ? "" : yield* readShellDelta(id, info.status !== "running");
+            yield* applyShellStatus(id, shell, info, delta, fromStart);
           }).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Could not recover an OpenCode shell.", cause).pipe(
@@ -3814,6 +3833,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 ? { needsUserAction: true }
                 : {}),
               running: true,
+              statusUnconfirmed: recovered?.statusUnconfirmed === true,
               output: "",
               cursor: 0,
             });
@@ -5231,6 +5251,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           { concurrency: 4, discard: true },
         ).pipe(Effect.timeout(INVENTORY_TIMEOUT), Effect.ignore({ log: true }));
       }
+      // Recovery can fail and skips older servers; the output poll checks what it leaves unconfirmed.
+      shellStatusGeneration += 1;
+      for (const shell of shells.values()) shell.statusUnconfirmed = true;
       if (serverExited) for (const shell of shells.values()) shell.serverExited = true;
       for (const state of threads.values()) {
         yield* recoverShells(state).pipe(Effect.ignore({ log: true }));
@@ -5339,32 +5362,63 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               shell,
               cursor: shell.cursor,
               output: shell.output,
+              statusGeneration: shellStatusGeneration,
             })),
         ),
       );
       yield* Effect.forEach(
         snapshots,
         (snapshot) =>
-          fetchShellOutput(snapshot.id, snapshot).pipe(
-            Effect.flatMap((next) =>
-              lock.withPermit(
-                Effect.gen(function* () {
-                  const shell = shells.get(snapshot.id);
-                  // An exit, Stop, or recovery may have consumed this cursor while the request was in flight.
-                  if (
-                    shell !== snapshot.shell ||
-                    !shell.running ||
-                    shell.cursor !== snapshot.cursor
+          Effect.gen(function* () {
+            const { id, shell } = snapshot;
+            // Stop waits for the lock, so every request finishes before taking it.
+            const checked =
+              shell.statusUnconfirmed === true
+                ? yield* findShell(id, shell).pipe(
+                    Effect.tapCause((cause) =>
+                      Effect.logDebug("Could not read OpenCode shell status.", cause),
+                    ),
+                    Effect.option,
                   )
-                    return;
-                  const delta = commitShellOutput(shell, next);
-                  if (needsOutputRow(shell)) yield* emitShell(snapshot.id, "running");
-                  yield* emitShellOutputDelta(snapshot.id, delta, snapshot.cursor === 0);
-                }),
-              ),
-            ),
-            Effect.ignore({ log: true }),
-          ),
+                : Option.none();
+            const info = Option.getOrUndefined(checked);
+            const next =
+              Option.isSome(checked) && info === undefined
+                ? Option.none()
+                : yield* fetchShellOutput(
+                    id,
+                    snapshot,
+                    info !== undefined && info.status !== "running",
+                  ).pipe(
+                    Effect.tapCause((cause) =>
+                      Effect.logDebug("Could not read OpenCode shell output.", cause),
+                    ),
+                    Effect.option,
+                  );
+            if (Option.isNone(checked) && Option.isNone(next)) return;
+            yield* lock.withPermit(
+              Effect.gen(function* () {
+                // An exit, Stop, or recovery may have consumed this cursor while the request was in flight.
+                if (
+                  shells.get(id) !== shell ||
+                  !shell.running ||
+                  shell.stopping === true ||
+                  shell.cursor !== snapshot.cursor ||
+                  snapshot.statusGeneration !== shellStatusGeneration
+                )
+                  return;
+                const fromStart = snapshot.cursor === 0;
+                const delta = Option.isSome(next) ? commitShellOutput(shell, next.value) : "";
+                if (Option.isSome(checked)) {
+                  yield* applyShellStatus(id, shell, info, delta, fromStart);
+                  if (!shell.running) yield* syncRosterAncestors(shell.state);
+                  return;
+                }
+                if (needsOutputRow(shell)) yield* emitShell(id, "running");
+                yield* emitShellOutputDelta(id, delta, fromStart);
+              }),
+            );
+          }).pipe(Effect.ignore({ log: true })),
         { concurrency: 4, discard: true },
       );
     }).pipe(Effect.repeat(Schedule.spaced("2 seconds")), Effect.forkScoped);
@@ -6617,6 +6671,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         [...threads.values()].some(
           (state) => owesWork(state) || state.leftovers.size > 0 || state.lostShells.length > 0,
         ),
+      ),
+      // Shells on a server T3 started die when T3 stops it; an external server outlives T3.
+      hasProcessBoundBackgroundWork: Effect.sync(
+        () =>
+          !connection.external &&
+          shells
+            .values()
+            .some((shell) => shell.running && threads.get(shell.state.sessionId) === shell.state),
       ),
       hasPendingBackgroundWorkForThread: (providerThread) =>
         Effect.sync(() => {
