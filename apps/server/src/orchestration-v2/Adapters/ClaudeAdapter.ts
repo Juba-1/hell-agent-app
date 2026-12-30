@@ -10789,7 +10789,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
           if (subagent.childThread === null) {
             const childThread = makeSubagentChildThread({
-              parentThread: input.context.input.appThread,
+              // A nested subagent's thread hangs under the subagent that launched it; its task
+              // record stays on the session thread, which owns the run.
+              parentThread: input.owner?.childThread ?? input.context.input.appThread,
               childThreadId,
               parentNodeId: nodeId,
               activeProviderThreadId: null,
@@ -15232,12 +15234,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               if (message.tool_use_id !== undefined) {
                 pendingSubagentLaunchesByToolUseId.delete(message.tool_use_id);
               }
+              // The launcher's Agent frame can reach us after this task_started; parent_task_id cannot.
               const owner =
-                launch?.ownerToolUseId === undefined
+                (message.parent_task_id === undefined
                   ? undefined
-                  : yield* resolveSubagentByToolUseId(context, launch.ownerToolUseId);
-              // Nested subagents default to their owner's model.
-              const model = launch?.model ?? owner?.task.model ?? undefined;
+                  : (yield* Ref.get(sessionSubagentsByTaskId)).get(message.parent_task_id)) ??
+                (launch?.ownerToolUseId === undefined
+                  ? undefined
+                  : yield* resolveSubagentByToolUseId(context, launch.ownerToolUseId));
+              // Nested subagents default to their owner's model. Without the launch frame the
+              // child may have picked its own, so leave it for the transcript lookup.
+              const model =
+                launch === undefined ? undefined : (launch.model ?? owner?.task.model ?? undefined);
               if (
                 message.is_backgrounded === true &&
                 !(yield* isNestedSubagentTask(message.task_id))
