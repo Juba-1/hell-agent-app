@@ -5,6 +5,8 @@ import type { UsageAccessPrompt } from "@t3tools/client-runtime/state/usage-acce
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import {
+  ALL_TIME_SINCE_DAY,
+  allTimeChartSinceDay,
   enumerateDays,
   enumerateHourStarts,
   formatCount,
@@ -77,6 +79,7 @@ const WINDOW_OPTIONS = [
   { value: 7, label: msg({ context: "short label for the past 7 days" })`7d` },
   { value: 30, label: msg({ context: "short label for the past 30 days" })`30d` },
   { value: 90, label: msg({ context: "short label for the past 90 days" })`90d` },
+  { value: "all", label: msg({ context: "short label for all-time usage" })`All` },
 ] as const;
 
 const CHART_HEIGHT = 156;
@@ -115,7 +118,7 @@ export function UsageScreen() {
   const listBottomPadding = useListBottomPadding(18);
   const [view, setView] = useState<UsageView>("limits");
   const [windowSelection, setWindowSelection] = useState<{
-    readonly days: number;
+    readonly days: number | "all";
     readonly window: ReturnType<typeof makeWindow>;
   } | null>(null);
   const showingLimits = view === "limits";
@@ -177,7 +180,7 @@ export function UsageScreen() {
     }
     setView(next);
   }, []);
-  const selectWindow = (days: number) =>
+  const selectWindow = (days: number | "all") =>
     setWindowSelection({ days, window: makeWindow(days, undefined, days === 1 ? "hour" : "day") });
   const refreshWindow = () => {
     if (refreshingRef.current) return;
@@ -199,12 +202,18 @@ export function UsageScreen() {
     });
   };
 
+  const chartSinceDay =
+    window === null
+      ? ""
+      : window.sinceDay === ALL_TIME_SINCE_DAY
+        ? allTimeChartSinceDay(merged.daily, window.untilDay)
+        : window.sinceDay;
   const chartDays =
     window === null
       ? []
       : isPast24Hours && window.sinceTime !== undefined && window.untilTime !== undefined
         ? enumerateHourStarts(window.sinceTime, window.untilTime)
-        : enumerateDays(window.sinceDay, window.untilDay);
+        : enumerateDays(chartSinceDay, window.untilDay);
   const chartTotals: readonly DailyTotals[] = isPast24Hours
     ? merged.hourly.map((hour) => ({
         day: hour.hourStart,
@@ -432,7 +441,7 @@ export function UsageScreen() {
             daily={chartTotals}
             metric={metric}
             isPast24Hours={isPast24Hours}
-            sinceDay={window.sinceDay}
+            sinceDay={chartSinceDay}
             untilDay={window.untilDay}
             timeZone={window.timeZone}
             progressLabel={progress.label}
@@ -621,10 +630,11 @@ function ChartCard(props: {
   const locale = useFormattingLocale();
   const [scrubIndex, setScrubIndex] = useState<number | null>(null);
   const hasActivity = props.daily.some((period) => period.totalTokens > 0);
+  const spansYears = props.sinceDay.slice(0, 4) !== props.untilDay.slice(0, 4);
   const axisLabel = (index: number, day: string) =>
     props.isPast24Hours
       ? formatHourShort(props.days[index] ?? "", props.timeZone)
-      : formatDayShort(day, locale);
+      : formatDayShort(day, locale, spansYears);
 
   const chartDays = buildChartDays(props.days, props.daily, props.metric);
   const scrubbed =

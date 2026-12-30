@@ -20,6 +20,8 @@ import {
   type MergedUsage,
 } from "@t3tools/shared/usageMerge";
 import {
+  ALL_TIME_SINCE_DAY,
+  allTimeChartSinceDay,
   enumerateDays,
   enumerateHourStarts,
   formatCount,
@@ -106,6 +108,11 @@ const WINDOW_OPTIONS = [
     label: msg({ context: "short label for the past 90 days" })`90d`,
     accessibilityLabel: msg("Past 90 days"),
   },
+  {
+    value: "all",
+    label: msg({ context: "short label for all-time usage" })`All`,
+    accessibilityLabel: msg("All time"),
+  },
 ] as const;
 
 const CHART_HEIGHT = 156;
@@ -162,7 +169,10 @@ function UsageScreen(props: {
   // A workspace pane knows its width in the render that resizes it; measuring lags a frame.
   const width = useWorkspaceSettledContentWidth() ?? measuredWidth;
   const wide = width >= WIDE_WIDTH;
-  const [windowSelection, setWindowSelection] = useState(() => ({
+  const [windowSelection, setWindowSelection] = useState<{
+    readonly days: number | "all";
+    readonly window: ReturnType<typeof makeWindow>;
+  }>(() => ({
     days: 30,
     window: makeWindow(30),
   }));
@@ -199,7 +209,11 @@ function UsageScreen(props: {
     })),
   );
 
-  const days = enumerateDays(window.sinceDay, window.untilDay);
+  const chartSinceDay =
+    window.sinceDay === ALL_TIME_SINCE_DAY
+      ? allTimeChartSinceDay(merged.daily, window.untilDay)
+      : window.sinceDay;
+  const days = enumerateDays(chartSinceDay, window.untilDay);
   const chartDays =
     isPast24Hours && window.sinceTime !== undefined && window.untilTime !== undefined
       ? enumerateHourStarts(window.sinceTime, window.untilTime)
@@ -225,7 +239,7 @@ function UsageScreen(props: {
     },
     m,
   );
-  const selectWindow = (days: number) => {
+  const selectWindow = (days: number | "all") => {
     setWindowSelection({
       days,
       window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
@@ -255,7 +269,7 @@ function UsageScreen(props: {
     days: chartDays,
     daily: chartTotals,
     metric,
-    sinceDay: window.sinceDay,
+    sinceDay: chartSinceDay,
     untilDay: window.untilDay,
     isPast24Hours,
     timeZone: window.timeZone,
@@ -580,6 +594,8 @@ function ChartCard(props: {
     </View>
   );
 
+  const spansYears = props.sinceDay.slice(0, 4) !== props.untilDay.slice(0, 4);
+
   return (
     <View
       className={`gap-4 rounded-[24px] border-continuous bg-grouped-card p-4${props.fill ? " flex-1" : ""}`}
@@ -607,12 +623,12 @@ function ChartCard(props: {
         <Text className="text-xs text-foreground-tertiary">
           {props.isPast24Hours
             ? usageAxisHourLabel(props.days[0] ?? "", locale, props.timeZone)
-            : usageAxisDayLabel(props.sinceDay, locale)}
+            : usageAxisDayLabel(props.sinceDay, locale, spansYears)}
         </Text>
         <Text className="text-xs text-foreground-tertiary">
           {props.isPast24Hours
             ? usageAxisHourLabel(props.days[props.days.length - 1] ?? "", locale, props.timeZone)
-            : usageAxisDayLabel(props.untilDay, locale)}
+            : usageAxisDayLabel(props.untilDay, locale, spansYears)}
         </Text>
       </View>
       {props.title ? null : <UsageRows entries={merged.providers} metric={metric} />}
@@ -713,7 +729,7 @@ function UsageRows({
           formatCount(entry.totalTokens, locale),
           m,
         );
-        return (
+  return (
           <View
             key={model ? `${provider}:${entry.model}` : provider}
             accessible

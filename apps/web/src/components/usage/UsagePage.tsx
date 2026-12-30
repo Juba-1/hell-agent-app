@@ -50,6 +50,8 @@ import type { EnvironmentUsageStatus } from "@t3tools/client-runtime/state/usage
 import { useUsage } from "../../state/usage";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
+  ALL_TIME_SINCE_DAY,
+  allTimeChartSinceDay,
   enumerateDays,
   enumerateHourStarts,
   formatCount,
@@ -126,7 +128,7 @@ function isUsageMetric(value: string | null | undefined): value is UsageMetric {
   return METRIC_OPTIONS.some((option) => option.value === value);
 }
 
-function isUsageWindowDays(value: number): value is UsagePagePreferences["windowDays"] {
+function isUsageWindowDays(value: number | string): value is UsagePagePreferences["windowDays"] {
   return WINDOW_OPTIONS.some((option) => option.days === value);
 }
 
@@ -263,7 +265,7 @@ export function UsagePage() {
     setPreferences(nextPreferences);
     saveUsagePagePreferences(nextPreferences);
   };
-  const selectWindow = (days: number) => {
+  const selectWindow = (days: number | "all") => {
     if (!isUsageWindowDays(days)) return;
     updatePreferences({ windowDays: days });
     setWindowSelection({
@@ -377,7 +379,11 @@ export function UsagePage() {
     if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
   }, [showingLimits, connectedLimitsEnvironments]);
 
-  const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
+  const chartSinceDay =
+    shownWindow.sinceDay === ALL_TIME_SINCE_DAY
+      ? allTimeChartSinceDay(merged.daily, shownWindow.untilDay)
+      : shownWindow.sinceDay;
+  const days = enumerateDays(chartSinceDay, shownWindow.untilDay);
   const hours =
     shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
       ? []
@@ -390,10 +396,11 @@ export function UsagePage() {
         (presentation.serverConfig?.providers ?? []).some(usesChatGptSharing),
     );
 
+  const spansYears = chartSinceDay.slice(0, 4) !== shownWindow.untilDay.slice(0, 4);
   const windowLabel =
     shownHourly && shownWindow.sinceTime !== undefined && shownWindow.untilTime !== undefined
       ? gt`${{ start: formatDateTimeShort(shownWindow.sinceTime, shownWindow.timeZone, hour12, locale) }} to ${{ end: formatDateTimeShort(shownWindow.untilTime, shownWindow.timeZone, hour12, locale) }}`
-      : gt`${{ start: formatDayShort(shownWindow.sinceDay, locale) }} to ${{ end: formatDayShort(shownWindow.untilDay, locale) }}`;
+      : gt`${{ start: formatDayShort(chartSinceDay, locale, spansYears) }} to ${{ end: formatDayShort(shownWindow.untilDay, locale, spansYears) }}`;
   const windowOptionLabel = WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label;
   const metricOptionLabel = METRIC_OPTIONS.find((option) => option.value === metric)?.label;
   const topbarContent = (
@@ -442,7 +449,7 @@ export function UsagePage() {
             value={[String(windowDays)]}
             onValueChange={(next) => {
               const value = next[0];
-              if (value) selectWindow(Number(value));
+              if (value) selectWindow(value === "all" ? "all" : Number(value));
             }}
           >
             {WINDOW_OPTIONS.map((option) => (
@@ -480,7 +487,10 @@ export function UsagePage() {
       </div>
       <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
         {showingLimits ? null : (
-          <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
+          <Select
+            value={String(windowDays)}
+            onValueChange={(value) => selectWindow(value === "all" ? "all" : Number(value))}
+          >
             <SelectTrigger
               aria-label={gt`Usage period`}
               size="compact"
