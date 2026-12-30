@@ -11,12 +11,12 @@ jobs:
           ref: da611469b684df6d8dead4616562e98ab86753be
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: corepack enable && corepack prepare pnpm@12.26.0 --activate
       - run: pnpm install --frozen-lockfile || pnpm install
       - name: Rename web branding
         run: grep -rl "T3 Code" apps/web --include="*.tsx" --include="*.ts" --include="*.html" --include="*.json" | xargs sed -i "s/T3 Code/Juba Agent/g" || true
-      - run: pnpm --filter @t3tools/web build && pnpm --filter t3 build && pnpm --filter t3 build:bundle
+      - run: pnpm run build:desktop
       - name: Sanity check server bundle
         run: for f in apps/server/dist/*.mjs; do node --check "$f" || exit 1; done
       - name: Package
