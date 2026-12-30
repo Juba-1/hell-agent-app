@@ -49,18 +49,50 @@ export function cursorSdkFailureMessage(error: CursorAgentSdkRunnerError): strin
 }
 
 // The SDK maps backend details to codes like PRO_USER_USAGE_LIMIT or RATE_LIMITED, without a status.
-const CURSOR_USAGE_LIMIT_CODE =
-  /^(?:resource_exhausted|rate_limited(?:_changeable)?|\w*_usage_limit|\w*_rate_limit(?:_exceeded)?)$/i;
+const CURSOR_USAGE_LIMIT_CODE = /^\w*_usage_limit$/i;
+// Cursor sends USAGE_PRICING_REQUIRED both for an exhausted account and for a model outside the plan,
+// so only the text tells them apart.
+const CURSOR_USAGE_LIMIT_MESSAGE = /\busage limit (?:reached|exceeded)\b|\bhit your usage limit\b/i;
+const CURSOR_RATE_LIMIT_CODE =
+  /^(?:resource_exhausted|rate_limited(?:_changeable)?|\w*_rate_limit(?:_exceeded)?)$/i;
 
-export function isCursorUsageLimitError(cause: unknown): boolean {
+function cursorLimitKind(cause: unknown): "usage" | "rate" | undefined {
   const error = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
-  if (typeof error !== "object" || error === null) return false;
+  if (typeof error !== "object" || error === null) return undefined;
   const code = Reflect.get(error, "code");
-  return (
-    Reflect.get(error, "name") === "RateLimitError" ||
+  const message = Reflect.get(error, "message");
+  if (
+    (typeof code === "string" && CURSOR_USAGE_LIMIT_CODE.test(code)) ||
+    (typeof message === "string" && CURSOR_USAGE_LIMIT_MESSAGE.test(message))
+  ) {
+    return "usage";
+  }
+  return Reflect.get(error, "name") === "RateLimitError" ||
     Reflect.get(error, "status") === 429 ||
-    (typeof code === "string" && CURSOR_USAGE_LIMIT_CODE.test(code))
-  );
+    (typeof code === "string" && CURSOR_RATE_LIMIT_CODE.test(code))
+    ? "rate"
+    : undefined;
+}
+
+export const isCursorUsageLimitError = (cause: unknown) => cursorLimitKind(cause) === "usage";
+export const isCursorRateLimitError = (cause: unknown) => cursorLimitKind(cause) === "rate";
+
+/** Overrides for `makeProviderFailure` when Cursor refused the run over a limit. */
+export function cursorLimitFailure(cause: unknown) {
+  switch (cursorLimitKind(cause)) {
+    case "usage":
+      return { class: "usage_limit" } as const;
+    case "rate":
+      return {
+        class: "provider_error",
+        // Delegate launches back off on this code.
+        code: "rate_limit",
+        message:
+          "The model provider is rate-limiting or temporarily out of capacity. Please try again in a moment.",
+      } as const;
+    case undefined:
+      return {};
+  }
 }
 
 // Sandboxing fails without cursorsandbox or after a process-wide unsupported result.
