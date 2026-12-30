@@ -11,6 +11,7 @@ import type {
   PullRequestState,
 } from "@t3tools/contracts/pullRequest";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { countedPullRequestChecks } from "@t3tools/client-runtime/pull-request-checks";
 import {
   CircleCheckIcon,
   CircleDashedIcon,
@@ -686,9 +687,10 @@ export function pullRequestChecksCountLabel(
 }
 
 export function summarizePullRequestChecks(
-  checks: ReadonlyArray<PullRequestCheck>,
+  reported: ReadonlyArray<PullRequestCheck>,
   resolve: MessageResolver = mSource,
 ): string {
+  const checks = countedPullRequestChecks(reported);
   if (checks.length === 0) return resolve(msg("No checks reported"));
   const actionRequired = checks.filter((check) => check.status === "action-required");
   const workflowApprovalRequired = actionRequired.filter(isWorkflowApprovalCheck).length;

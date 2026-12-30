@@ -44,6 +44,8 @@ import {
   resolveDisplayedPullRequestDetail,
   resolvePullRequestPrimaryControl,
   allowsSinglePullRequestMerge,
+  classifyPullRequestChecks,
+  describePullRequestChecks,
   pullRequestTabUsesActivity,
   shouldLoadPullRequestActivity,
   shouldRefreshPullRequestActivityRead,
@@ -1363,5 +1365,21 @@ describe("pullRequestLinkSubject", () => {
       commits: [],
     });
     expect(subject).toMatchObject({ excerpt: "[x] مراجعة", direction: "rtl" });
+  });
+});
+
+describe("placeholder pull request checks", () => {
+  it("never read as passing", () => {
+    const passed: PullRequestCheck = {
+      name: "CI",
+      status: "success",
+      description: null,
+      url: null,
+    };
+    const withheld: PullRequestCheck = { ...passed, status: "neutral", placeholder: true };
+    const unreadApproval: PullRequestCheck = { ...withheld, status: "action-required" };
+    expect(classifyPullRequestChecks([withheld])).toBe("none");
+    expect(describePullRequestChecks([withheld])).toBe("No checks reported");
+    expect(classifyPullRequestChecks([passed, unreadApproval])).toBe("pending");
   });
 });
