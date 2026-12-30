@@ -937,7 +937,7 @@ function BreakdownSection(props: {
               label={gt`By speed`}
               segments={bySpeed}
               metric="cost"
-              aside={gt`${{ cost: formatUsd(speedCost.premium, locale) }} premium`}
+              aside={gt`Incl. ${{ cost: formatUsd(speedCost.premium, locale) }} premium`}
             />
           </View>
         ) : null}
