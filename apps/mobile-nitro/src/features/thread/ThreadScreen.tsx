@@ -494,7 +494,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const split = useOptionalSplitView();
   const [chosenInspectorMode, setChosenInspectorMode] = useState<ThreadInspectorMode | null>(null);
   const [inspectorTerminalId, setInspectorTerminalId] = useState<string | undefined>(undefined);
-  const [previewTarget, setPreviewTarget] = useState<ThreadInspectorPreviewTarget | null>(null);
+  const previewTarget = params.inspector ?? null;
   const environmentLabel = useAtomValue(
     settingsTargetsAtom,
     (targets) => targets.find((entry) => entry.environmentId === environmentId)?.label,
@@ -505,10 +505,14 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const thread = useAtomValue(environmentThreadDetails.threadOutlineAtom(threadRef));
   const syncingMessages = useSyncingMessages(threadRef, thread !== null);
   const shell = useAtomValue(environmentThreadShells.quietThreadShellAtom(threadRef));
-  const titleMenu = useThreadTitleMenu(environmentId, inspectorPreview ? null : shell);
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
   const requests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(threadRef));
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canShareWithGuest = useCanShareWithGuest(environmentId);
+  const titleMenu = useThreadTitleMenu(environmentId, inspectorPreview ? null : shell, {
+    operate: canOperate,
+    share: canShareWithGuest,
+  });
   const approval = requests?.approvals[0] ?? null;
   const userInput = requests?.userInputs[0] ?? null;
   const runControls = useThreadRunControls(threadRef);
@@ -650,11 +654,11 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         split.hideInspector();
         return;
       }
-      setPreviewTarget(target);
+      navigation.setParams({ inspector: target });
       setChosenInspectorMode("preview");
       split.showInspector();
     },
-    [canUseInspectorColumn, environmentId, split, threadId],
+    [canUseInspectorColumn, environmentId, navigation, split, threadId],
   );
 
   const threadInspectorShortcuts = useMemo(
@@ -707,7 +711,6 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
         }
       : {}),
   });
-  const canShareWithGuest = useCanShareWithGuest(environmentId);
   const { totalCount: linkedPullRequests, hasOverflow: hasLinkedPullRequestOverflow } =
     gitMenu.linkedPullRequests;
   const hasSubagents = useThreadHasSubagents(threadRef);
