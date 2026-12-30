@@ -644,6 +644,7 @@ export interface ProjectionRuntimeResponseContext {
 
 const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "runIds",
+  "runOrdinal",
   "throughRunId",
   "runForMessageId",
   "scheduledRunMessageId",
@@ -690,6 +691,7 @@ export interface ProjectionRecordFilter {
   readonly turnItemRunIds?: ReadonlyArray<RunId | null>;
   readonly turnItemNodeIds?: ReadonlyArray<NodeId>;
   readonly runIds?: ReadonlyArray<RunId>;
+  readonly runOrdinal?: number;
   /** Limits loaded runs to this thread's runs at or before `throughRunId`'s ordinal. */
   readonly throughRunId?: RunId;
   /** Stop keeps the live queue, latest runs, and older runs with work it still owns. */
@@ -6313,6 +6315,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   )`
               }
               ${selectedRunIds === undefined ? sql`` : runIdsMatch(threadId, selectedRunIds, filter?.includeRestartContinuations)}
+              ${filter?.runOrdinal === undefined ? sql`` : sql`AND ordinal = ${filter.runOrdinal}`}
               ${
                 filter?.restartContinuationsOnly === true
                   ? sql`AND run_id IN (
