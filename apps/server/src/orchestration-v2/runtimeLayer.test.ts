@@ -3984,6 +3984,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const during = (yield* orchestrator.getThreadProjection(threadId)).thread;
         assert.isNull(during.settledOverride);
         assert.isNull(during.archivedAt);
+        if (action === "settle") {
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make("runtime-layer-settle-after-run-watch"),
+            threadId,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 7,
+            watching: true,
+            link: { url: "https://github.com/pingdotgg/t3code/pull/7", source: "agent" },
+          });
+        }
         const now = yield* DateTime.now;
         yield* eventSink.write({
           commandId: CommandId.make(`runtime-layer-${action}-after-run-completed`),
@@ -4008,6 +4020,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           assert.isNotNull(sideChat.archivedAt);
         } else {
           assert.equal(projection.thread.settledOverride, "settled");
+          assert.isDefined(projection.thread.pullRequests?.[0]?.watch);
           assert.isNull(sideChat.archivedAt);
         }
       }),

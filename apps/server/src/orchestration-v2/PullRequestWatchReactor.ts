@@ -27,6 +27,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -178,7 +179,6 @@ type WatchEndReason =
   | "closed"
   | "unreadable"
   | "comment-limit"
-  | "settled"
   | "moved"
   | "subagent"
   | "stopped";
@@ -254,6 +254,8 @@ function planRead(
     detail:
       activity ||
       checksDue ||
+      // Closing and reopening between reads can leave the fingerprint unchanged.
+      group.targets.some(({ link }) => link.snapshot?.state === "closed") ||
       last.status !== fingerprint.status ||
       (fingerprint.checksTruncated === true &&
         now - last.detailAt >= QUIET_REREAD_MS &&
@@ -429,6 +431,29 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
         : { wake: { ...wake, messageId: MessageId.make(`message:pr-watch:${uuid}`) } }),
     });
   });
+
+  const refreshReopenedSnapshot = Effect.fn("PullRequestWatchReactor.refreshReopenedSnapshot")(
+    function* (target: WatchTarget, detail: PullRequestDetail, now: number) {
+      const { link, thread } = target;
+      if (link.snapshot?.state !== "closed") return;
+      const uuid = yield* random.uuidV4();
+      yield* engine.dispatch({
+        type: "thread.pull-request-link.sync",
+        commandId: CommandId.make(`server:pr-watch-reopened:${thread.id}:${uuid}`),
+        threadId: thread.id,
+        ...identityOf(link),
+        snapshot: {
+          ...link.snapshot,
+          state: "open",
+          closedAt: null,
+          updatedAt: detail.updatedAt,
+          syncedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+        },
+        stack: link.stack,
+        replacesSyncedAt: link.snapshot.syncedAt,
+      });
+    },
+  );
 
   const giveUp = (target: WatchTarget, cause: Cause.Cause<PullRequestService.PullRequestError>) => {
     const error = Option.getOrUndefined(Cause.findErrorOption(cause));
@@ -672,11 +697,9 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const endsWithoutRead = ({ thread }: WatchTarget): WatchEndReason | undefined =>
     thread.handoff?.state === "departed"
       ? "moved"
-      : thread.settledOverride === "settled" || thread.settledAt !== null
-        ? "settled"
-        : thread.lineage.relationshipToParent === "subagent"
-          ? "subagent"
-          : undefined;
+      : thread.lineage.relationshipToParent === "subagent"
+        ? "subagent"
+        : undefined;
 
   const eachTarget = <E>(
     group: WatchGroup,
@@ -743,7 +766,12 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
     }
     const reference = referenceOf(group);
     // Invalidate cached reads before using the newer fingerprint; clients receive no notification.
-    if (fingerprint !== null || restart) yield* pullRequests.invalidate({ reference });
+    const snapshotEnded = group.targets.some(
+      ({ link }) => link.snapshot !== null && link.snapshot.state !== "open",
+    );
+    if (fingerprint !== null || restart || snapshotEnded) {
+      yield* pullRequests.invalidate({ reference });
+    }
     const [detailRead, activityRead] = yield* Effect.all(
       [
         Effect.exit(pullRequests.detail({ ...reference, allowStale: false })),
@@ -800,6 +828,9 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       lastReads.delete(group.key);
       return yield* eachTarget(group, (target) => finished(group.key, target, detail));
     }
+    // The orchestrator refuses news against a closed snapshot, and the link sync skips settled
+    // threads, so a reopened pull request's snapshot is corrected here.
+    yield* eachTarget(group, (target) => refreshReopenedSnapshot(target, detail, now));
 
     // A failed comments read leaves remarks incomplete, so the next pass reads them again;
     // checks, head and conflicts from the detail still reach the evaluator.

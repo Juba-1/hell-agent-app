@@ -688,7 +688,7 @@ export interface OrchestratorV2Shape {
     readonly threadId: ThreadId;
     readonly limitRecovery: OrchestrationV2LimitRecoveryUpdate;
   }) => Effect.Effect<void, OrchestratorV2Error>;
-  /** Recheck explicit unsettle and new PR watches under the thread lock before settling or archiving. */
+  /** Recheck explicit unsettle, and new PR watches before archiving, under the thread lock. */
   readonly closeThreadIfUnchanged: (input: {
     readonly action: "settle" | "archive";
     readonly commandId: CommandId;
@@ -1540,6 +1540,10 @@ function isStalePullRequestWatchStamp(
       candidate.source !== "stack-dismissed" && threadPullRequestKeysEqual(candidate, stamp),
   );
   if (link === undefined) return true;
+  // What someone wrote stays news after a merge or close.
+  const endedBySnapshot =
+    stamp.includesRemarks !== true &&
+    pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt);
   if (stamp.watchEnded === true) {
     // The final notice outlives its watch, but a replacement watch supersedes it.
     const latestWatch = link.watch ?? link.endedWatch;
@@ -1556,15 +1560,13 @@ function isStalePullRequestWatchStamp(
       ),
     );
     return (
-      !endedWithNotice ||
-      link.endedWatch?.startedAt !== stamp.watchStartedAt ||
-      pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
+      !endedWithNotice || link.endedWatch?.startedAt !== stamp.watchStartedAt || endedBySnapshot
     );
   }
   return (
     link.watch.startedAt !== stamp.watchStartedAt ||
     (stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
-    pullRequestSnapshotEndsWatch(link.snapshot, link.watch.startedAt)
+    endedBySnapshot
   );
 }
 
@@ -5669,13 +5671,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       const inactive =
         thread.archivedAt !== null ||
-        thread.settledOverride === "settled" ||
-        thread.settledAt !== null ||
         thread.handoff?.state === "departing" ||
         thread.handoff?.state === "departed" ||
         isProviderNativeSubagentThread(thread);
       // An idle thread dispatches immediately, bypassing queued-wake validation.
-      const outdated = entries.map(
+      const outdated = entries.some(
         ({ entry, link }) =>
           wake?.notification.source.kind === "monitor" &&
           entry.watch !== null &&
@@ -5696,28 +5696,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             link?.watch?.startedAt !== entry.startedAt ||
             (entry.watch !== null && entry.pushedAtBefore !== link.watch.pushedAt),
         ) ||
-        (wake && (inactive || raced)) ||
-        // One wake cannot drop the news of just some of its pull requests; the sender splits it.
-        (entries.length > 1 && outdated.some(Boolean))
+        // Dropping only the wake would record its news as told.
+        (wake && (inactive || raced || outdated))
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause:
-            "The pull request watch ended, its thread settled or a push replaced its head while it was read.",
+            "The pull request watch ended, its thread was archived, the pull request closed or a push replaced its head while it was read.",
         });
       }
       for (const { entry } of entries) {
         const { includesRemarks: _, ...mutation } = entry;
         yield* dispatchThreadMutation(mutation, events, effects);
       }
-      if (wake === undefined || outdated[0]) return;
+      if (wake === undefined) return;
       const { sections, ...wakeMessage } = wake;
       const stamps = entries.map(({ entry, key }, index) => ({
         ...key,
         watchStartedAt: entry.startedAt,
         headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
         ...(entry.watch === null ? { watchEnded: true } : {}),
+        ...(entry.includesRemarks === true ? { includesRemarks: true } : {}),
         ...(entries.length > 1 && sections?.[index] !== undefined
           ? { section: sections[index] }
           : {}),
@@ -5974,14 +5974,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type === "thread.pull-request.watch" &&
       command.watching &&
-      (thread.settledOverride === "settled" ||
-        thread.settledAt !== null ||
-        thread.archivedAt !== null)
+      thread.archivedAt !== null
     ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `Thread ${command.threadId} is settled or archived and cannot watch pull requests.`,
+        cause: `Thread ${command.threadId} is archived and cannot watch pull requests.`,
       });
     }
     // Child tasks report to their parent, which owns PR monitoring; child watches would cause unrelated wakes.
@@ -6248,6 +6246,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const automaticQueuedRuns = projection.runs.filter(
         (run) => run.status === "queued" && automaticMessageIds.has(run.userMessageId),
       );
+      // The watch already counts this news as told, so cancelling its wake would lose it for good.
+      const watchNewsQueued = queuedMessages
+        .values()
+        .some((message) =>
+          monitorPullRequestStamps(message.notification?.source).some(
+            (stamp) =>
+              stamp.watchEnded !== true &&
+              !isStalePullRequestWatchStamp(
+                { thread, messages: [...queuedMessages.values()] },
+                stamp,
+              ),
+          ),
+        );
       const runningRunExists = projection.runs.some((run) =>
         ["preparing", "starting", "running", "waiting"].includes(run.status),
       );
@@ -6281,9 +6292,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? "is still running. Stop it before settling."
           : queuedMessageExists
             ? "has a queued message. Send it or remove it from the queue before settling."
-            : awaitedSessionWorkExists
-              ? "is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle."
-              : null;
+            : watchNewsQueued
+              ? "has a pull request update its agent has not read yet. Resume the thread so the agent reads it, or stop watching or unlink the pull request, before settling."
+              : awaitedSessionWorkExists
+                ? "is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle."
+                : null;
       if (blocker !== null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -6690,7 +6703,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             limitRecovery: thread.limitRecovery
               ? { ...thread.limitRecovery, autoResume: false, snooze: false }
               : thread.limitRecovery,
-            pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
             // A settled group origin keeps anchoring its group by its reopen time, unless a later
             // drag placed it instead: then the reopen time would lift the group above that drop.
             unsettledAt: thread.activeOrderKey == null ? (thread.unsettledAt ?? null) : null,
@@ -7021,7 +7033,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   },
             );
           } else {
-            if (!existing) return thread;
+            if (
+              !existing ||
+              (command.replacesSyncedAt !== undefined &&
+                command.replacesSyncedAt !== existing.snapshot?.syncedAt)
+            ) {
+              return thread;
+            }
             const folded = foldDuplicatesInto(existing, links);
             pullRequests = folded.links.map((link) =>
               link === folded.existing
@@ -22354,6 +22372,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             );
           if (
+            input.action === "archive" &&
             threadPullRequestsOf(thread).some(
               (link) =>
                 link.watch !== undefined &&
