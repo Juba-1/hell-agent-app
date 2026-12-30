@@ -22,7 +22,11 @@ import {
   waitingOnSubagentsLabel,
 } from "../state/subagentRuntime.ts";
 import { extractToolActivityPresentation } from "./toolPresentation.ts";
-import { getQuestionAnswerHistory, getQuestionTextPreview } from "./userInput.ts";
+import {
+  getQuestionAnswerHistory,
+  getQuestionTextPreview,
+  indexQuestionAnswers,
+} from "./userInput.ts";
 import {
   turnItemDetailRevision,
   turnItemHasDetail,
@@ -204,6 +208,7 @@ type RawThreadFeedEntry = (
       readonly id: string;
       readonly createdAt: string;
       readonly message: ThreadFeedMessage;
+      readonly answeredQuestion?: ThreadFeedActivityGroup;
     }
   | {
       readonly type: "activity";
@@ -450,6 +455,7 @@ type ThreadFeedActivityGroup = Extract<ThreadFeedEntry, { readonly type: "activi
 const projectedEntriesCache = new WeakMap<
   OrchestrationV2ProjectedTurnItem,
   {
+    readonly question?: OrchestrationV2ProjectedTurnItem | undefined;
     readonly attemptId: RunAttemptId | null;
     readonly locale: string | undefined;
     readonly entries: ReadonlyArray<RawThreadFeedEntry>;
@@ -3520,7 +3526,7 @@ interface ThreadFeedBuild {
   readonly locale: string | undefined;
   readonly attempts: ReadonlyArray<OrchestrationV2RunAttempt> | undefined;
   readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode> | undefined;
-  readonly foldedAnswerRunIdByMessageId: ReadonlyMap<string, RunId | null>;
+  readonly answers: ReturnType<typeof indexQuestionAnswers>;
   readonly delegatedChildrenByRun: ReadonlyMap<RunId, ReadonlySet<string>>;
   readonly feed: ReadonlyArray<ThreadFeedEntry>;
   /** Grouping is empty before `row`: the rows before it produced `feed.slice(0, feedLength)`. */
@@ -3642,8 +3648,7 @@ export function buildThreadFeed(
   };
   // Thread-wide facts that change rows anywhere in the feed. A cached prefix
   // is reused only while these match the build that produced it.
-  // An answer that started a later run stays a normal message at that run's position.
-  const foldedAnswerRunIdByMessageId = new Map<string, RunId | null>();
+  const answers = indexQuestionAnswers(visibleTurnItems);
   const delegatedChildrenByRun = new Map<RunId, Set<string>>();
   // A stopped compaction's own row already says it stopped. A `/compact` run stopped
   // before its provider started has no such row, so it keeps the interrupted one.
@@ -3651,9 +3656,7 @@ export function buildThreadFeed(
   const compactedRunIds = new Set<RunId>();
   for (let i = 0; i < visibleTurnItems.length; i += 1) {
     const item = visibleTurnItems[i]!.item;
-    if (item.type === "user_input_request" && item.questionAnswer) {
-      foldedAnswerRunIdByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
-    } else if (item.type === "subagent" && item.origin === "app_owned" && item.runId !== null) {
+    if (item.type === "subagent" && item.origin === "app_owned" && item.runId !== null) {
       const children = delegatedChildrenByRun.get(item.runId);
       if (children !== undefined) children.add(item.subagentId);
       else delegatedChildrenByRun.set(item.runId, new Set([item.subagentId]));
@@ -3676,7 +3679,8 @@ export function buildThreadFeed(
     previous.locale === locale &&
     previous.attempts === options?.attempts &&
     nodesKeepAttempts(previous.nodes, options?.nodes, previous.rows) &&
-    mapsEqual(previous.foldedAnswerRunIdByMessageId, foldedAnswerRunIdByMessageId) &&
+    setsEqual(previous.answers.hidden, answers.hidden) &&
+    mapsEqual(previous.answers.late, answers.late) &&
     setMapsEqual(previous.delegatedChildrenByRun, delegatedChildrenByRun)
   ) {
     const firstChanged =
@@ -3710,11 +3714,7 @@ export function buildThreadFeed(
       item.status === "pending"
     )
       continue;
-    if (
-      item.type === "user_message" &&
-      foldedAnswerRunIdByMessageId.get(item.messageId) === item.runId
-    )
-      continue;
+    if (answers.hidden.has(row)) continue;
     if (
       item.type === "run_interrupt_request" ||
       (item.type === "run_interrupt_result" &&
@@ -3726,7 +3726,12 @@ export function buildThreadFeed(
     }
     const attemptId = resolveAttemptId(item);
     const cached = projectedEntriesCache.get(row);
-    if (cached?.attemptId === attemptId && cached.locale === locale) {
+    const question = answers.late.get(row);
+    if (
+      cached?.attemptId === attemptId &&
+      cached.locale === locale &&
+      cached.question === question
+    ) {
       for (const entry of cached.entries) {
         entries.push(entry);
         entryRows.push(index);
@@ -3796,6 +3801,17 @@ export function buildThreadFeed(
         type: "message",
         id: item.messageId,
         createdAt,
+        ...(question
+          ? {
+              answeredQuestion: {
+                type: "activity-group" as const,
+                id: item.messageId,
+                createdAt,
+                runId: item.runId,
+                activities: [toFeedActivity(question, attemptId, resolve, locale)],
+              },
+            }
+          : {}),
         message: {
           id: item.messageId,
           role: item.type === "user_message" ? "user" : "assistant",
@@ -3825,7 +3841,7 @@ export function buildThreadFeed(
           projectedItem: row,
         },
       };
-      projectedEntriesCache.set(row, { attemptId, locale, entries: [entry] });
+      projectedEntriesCache.set(row, { attemptId, locale, question, entries: [entry] });
       entries.push(entry);
       entryRows.push(index);
       continue;
@@ -3880,7 +3896,7 @@ export function buildThreadFeed(
     return entry;
   };
   if (anchoredMessages.length > 0) {
-    const retainedMessageIds = new Set(foldedAnswerRunIdByMessageId.keys());
+    const retainedMessageIds = new Set<string>(answers.messageIds);
     for (const entry of entries) {
       if (entry.type === "message") retainedMessageIds.add(entry.id);
     }
@@ -3918,7 +3934,7 @@ export function buildThreadFeed(
             locale,
             attempts: options?.attempts,
             nodes: options?.nodes,
-            foldedAnswerRunIdByMessageId,
+            answers,
             delegatedChildrenByRun,
             feed,
             restarts,

@@ -36,6 +36,7 @@ import {
   isContextHandoffActivityGroup,
   type ThreadFeedActivity,
   type ThreadFeedEntry,
+  type ThreadFeedMessage,
   type WorkRowCopyRequest,
   workEntryRowLabel,
 } from "@t3tools/client-runtime/work-log/thread-feed";
@@ -791,6 +792,21 @@ const AutomationMessage = memo(function AutomationMessage(props: {
   );
 });
 
+/** The model switch note below a message that is not drawn as a bubble. */
+function MessageModelSwitchNote(props: { readonly message: ThreadFeedMessage }) {
+  const { threadRef } = useActions();
+  const item = props.message.projectedItem?.item;
+  if (item?.type !== "user_message" || !item.modelSwitch) return null;
+  return (
+    <View layout={MOVED_NOTE_LAYOUT}>
+      <ThreadModelSwitchNote
+        environmentId={threadRef.environmentId}
+        modelSwitch={item.modelSwitch}
+      />
+    </View>
+  );
+}
+
 const UserMessage = memo(function UserMessage(props: {
   readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
   readonly continuesSteer: boolean;
@@ -815,14 +831,7 @@ const UserMessage = memo(function UserMessage(props: {
           fromEnvironmentId={message.linkedSender?.environmentId}
           toEnvironmentId={threadRef.environmentId}
         />
-        {modelSwitch ? (
-          <View layout={MOVED_NOTE_LAYOUT}>
-            <ThreadModelSwitchNote
-              environmentId={threadRef.environmentId}
-              modelSwitch={modelSwitch}
-            />
-          </View>
-        ) : null}
+        <MessageModelSwitchNote message={message} />
       </View>
     );
   }
@@ -2146,6 +2155,14 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
     case "message":
       if (entry.message.role !== "user") {
         return <AssistantMessage entry={entry} showMeta={props.row.showAssistantMeta} />;
+      }
+      if (entry.answeredQuestion) {
+        return (
+          <View>
+            <ActivityGroup row={props.row} entry={entry.answeredQuestion} />
+            <MessageModelSwitchNote message={entry.message} />
+          </View>
+        );
       }
       if (isAutomationMessage(entry.message)) {
         return (

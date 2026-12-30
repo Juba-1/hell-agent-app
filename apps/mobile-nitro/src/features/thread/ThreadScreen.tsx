@@ -1843,7 +1843,10 @@ const ThreadTimelinePane = memo(function ThreadTimelinePane(props: ThreadTimelin
         key: entry.id,
         data: {
           entry,
-          expandedRowIds: expandedIdsForEntry(entry, expandedRows),
+          expandedRowIds: expandedIdsForEntry(
+            (entry.type === "message" && entry.answeredQuestion) || entry,
+            expandedRows,
+          ),
           showAssistantMeta,
           ...(continuesSteer ? { continuesSteer } : {}),
           compactionActive,

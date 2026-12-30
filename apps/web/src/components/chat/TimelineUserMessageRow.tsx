@@ -6,6 +6,8 @@ import { voiceMessageDuration } from "@t3tools/shared/speech";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { findRevealRef } from "./markdownFindContext";
+import { projectedWorkEntry } from "../../session-logic";
+import { SimpleWorkEntryRow } from "./TimelineWorkEntryRow";
 import {
   type EnvironmentId,
   type MessageId,
@@ -433,22 +435,32 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
   const item = row.projectedItem?.item;
   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
   const note = useModelSwitchNote(ctx.activeThreadEnvironmentId, modelSwitch);
-  const specialRow =
-    ctx.workflowOpening?.messageId === row.message.id ? (
-      <WorkflowOpeningBlock
-        opening={ctx.workflowOpening}
-        environmentId={ctx.activeThreadEnvironmentId}
-        onOpenThread={(threadId, intent) =>
-          ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
-        }
-      />
-    ) : isThreadMoveMessage(row.message) ? (
-      <ThreadMovedRow
-        from={row.message.linkedSender ?? null}
-        toEnvironmentId={ctx.activeThreadEnvironmentId}
-        onOpenThread={ctx.onOpenThread}
-      />
-    ) : null;
+  const m = useMessages();
+  const specialRow = row.message.answeredQuestion ? (
+    <SimpleWorkEntryRow
+      workEntry={{
+        ...projectedWorkEntry(row.message.answeredQuestion, m),
+        createdAt: row.createdAt,
+        runId: row.message.runId,
+      }}
+      workspaceRoot={ctx.workspaceRoot}
+      groupAnchorKey={row.id}
+    />
+  ) : ctx.workflowOpening?.messageId === row.message.id ? (
+    <WorkflowOpeningBlock
+      opening={ctx.workflowOpening}
+      environmentId={ctx.activeThreadEnvironmentId}
+      onOpenThread={(threadId, intent) =>
+        ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
+      }
+    />
+  ) : isThreadMoveMessage(row.message) ? (
+    <ThreadMovedRow
+      from={row.message.linkedSender ?? null}
+      toEnvironmentId={ctx.activeThreadEnvironmentId}
+      onOpenThread={ctx.onOpenThread}
+    />
+  ) : null;
   return (
     <>
       {item?.type === "user_message" && item.freshContext ? <FreshSessionRow /> : null}

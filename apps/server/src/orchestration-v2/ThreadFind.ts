@@ -11,7 +11,11 @@ import {
   findThreadSearchOccurrences,
 } from "@t3tools/shared/threadSearch";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
-import { questionAnswerEntries } from "@t3tools/shared/questionAnswers";
+import {
+  isUneditedQuestionReply,
+  questionAnswerEntries,
+  type QuestionReply,
+} from "@t3tools/shared/questionAnswers";
 import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
@@ -567,14 +571,15 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           );
         // An answered question card shows its questions and answers, including an answer sent
         // during the same run, which must not match again as its own message.
-        const foldedAnswerRunIds = new Map<string, OrchestrationV2TurnItem["runId"]>();
+        const questions = new Map<string, FindPayload>();
         const answeredCards = new Map<number, RenderedDocument>();
+        const uneditedReply = new Map<number, (reply: QuestionReply) => boolean>();
         for (const payload of payloads) {
           if (payload.type !== "user_input_request") continue;
           const decoded = yield* decode(payload);
           const { item } = decoded;
           if (item.type !== "user_input_request" || !item.questionAnswer) continue;
-          foldedAnswerRunIds.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
+          questions.set(`async-answer:${item.questionAnswer.requestId}`, payload);
           // The timeline replaces an answered Claude resume prompt with its run's compaction.
           if (
             item.runId !== null &&
@@ -592,11 +597,39 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
                 entry.noneSelected ? (input.noneSelectedLabel ?? "None selected") : entry.text,
               ].filter((text): text is string => Boolean(text)),
           );
+          const { questionAnswer, questions: asked } = item;
+          uneditedReply.set(payload.position, (reply) =>
+            isUneditedQuestionReply(reply, questionAnswer, asked),
+          );
           answeredCards.set(payload.position, {
             ...documentFor(decoded, 0),
             segments,
             sourceLength: segments.reduce((sum, text) => sum + text.length, 0),
           });
+        }
+        const foldedAnswers = new Set<number>();
+        for (const payload of payloads) {
+          if (payload.type !== "user_message") continue;
+          const question = questions.get(payload.entryId);
+          if (question?.sourceThreadId !== payload.sourceThreadId) continue;
+          if (question.runId === payload.runId) {
+            foldedAnswers.add(payload.position);
+            continue;
+          }
+          const card = answeredCards.get(question.position);
+          const decoded = yield* decode(payload);
+          const { item } = decoded;
+          // An answer that started a later run shows the card there instead of at the question.
+          if (
+            card &&
+            item.type === "user_message" &&
+            uneditedReply.get(question.position)?.(item) &&
+            item.runId !== null &&
+            !(item.inputIntent === "queued_turn" && item.status === "pending")
+          ) {
+            answeredCards.delete(question.position);
+            answeredCards.set(payload.position, { ...card, ...documentFor(decoded, 0) });
+          }
         }
         // The timeline hides an empty reply's fallback when its run shows an HTML render or MCP app.
         const embeddedResultRunIds = new Set<OrchestrationV2TurnItem["runId"]>();
@@ -612,7 +645,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         const uncached: Array<FindPayload | RenderedDocument> = payloads.filter(
           (row) =>
             (row.type !== "user_input_request" || answeredCards.has(row.position)) &&
-            !(row.type === "user_message" && foldedAnswerRunIds.get(row.entryId) === row.runId),
+            !foldedAnswers.has(row.position),
         );
         if (fileSystem && config && data.visuals?.length) {
           for (const visual of data.visuals) {
