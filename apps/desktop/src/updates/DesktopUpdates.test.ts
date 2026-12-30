@@ -53,7 +53,7 @@ describe("DesktopUpdates", () => {
 
       const listed = yield* linuxState({
         packageType: "deb\n",
-        dpkgFileList: "/usr/share/doc/t3code\n/opt/T3 Code/t3code\n",
+        dpkgFileList: "/usr/share/doc/t3code\n/opt/Juba Agent/t3code\n",
       });
       assert.equal(listed.state.status, "idle");
       assert.isTrue(listed.canInstallUpdates);
@@ -64,7 +64,7 @@ describe("DesktopUpdates", () => {
 
       const repackaged = yield* linuxState({
         packageType: "deb\n",
-        dpkgFileList: "/opt/T3 Code (Nightly)/t3code\n",
+        dpkgFileList: "/opt/Juba Agent (Nightly)/t3code\n",
       });
       assert.equal(repackaged.state.status, "disabled");
       assert.isFalse(repackaged.canInstallUpdates);
@@ -1119,7 +1119,7 @@ describe("describeUpdateErrorCause", () => {
 });
 
 describe("DesktopUpdates under a managed policy", () => {
-  const message = "Example Corp manages T3 Code updates.";
+  const message = "Example Corp manages Juba Agent updates.";
   const managed = (
     policy: Partial<DesktopUpdatePolicy.UpdatePolicy>,
   ): DesktopUpdatePolicy.UpdatePolicy => ({

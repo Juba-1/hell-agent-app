@@ -271,7 +271,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const admin = yield* serverAuth.issueSession({ label: "Owner" });
-        const names = ["T3 Code Desktop", "T3 Code Web"];
+        const names = ["Juba Agent Desktop", "Juba Agent Web"];
         for (const label of names) {
           const { thumbprint: proofKeyThumbprint } = makeDpopKey();
           const { credential } = yield* serverAuth.issueConnectCredential({
@@ -483,7 +483,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const day = 24 * 60 * 60 * 1000;
         const issue = (peerLink: boolean) =>
           serverAuth.issueMcpClientSession({
-            label: peerLink ? "T3 Code · A" : "ChatGPT",
+            label: peerLink ? "Juba Agent · A" : "ChatGPT",
             access: "auto",
             peerLink,
             client: requestMetadata,
@@ -704,7 +704,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           pairing.credential,
           undefined,
-          { ...requestMetadata, label: "T3 Code Desktop" },
+          { ...requestMetadata, label: "Juba Agent Desktop" },
         );
         const first = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           "desktop-bootstrap-token",
